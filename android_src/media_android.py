@@ -887,8 +887,8 @@ def webview_show(url: str | None = None):
             visible = _webview_container.getVisibility() == View.VISIBLE
         except Exception:
             visible = False
-        if _webview_shown and visible and url is None:
-            return
+        # Always repair native z-order on return; another surface can have
+        # covered this view even while its visibility flag remained VISIBLE.
         _webview_container.setVisibility(View.VISIBLE)
         _webview_shown = True
         try:
@@ -902,7 +902,7 @@ def webview_show(url: str | None = None):
         # on some phones every time users switch between UI and Web/YT.
         if url:
             _webview.loadUrl(_force_mobile_youtube_url(url) or url)
-        elif _webview.getUrl() is None:
+        elif str(_webview.getUrl() or "").strip().lower() in ("", "about:blank"):
             _webview.loadUrl("https://m.youtube.com/")
         log("[WEB] WebView shown")
     except Exception as e:

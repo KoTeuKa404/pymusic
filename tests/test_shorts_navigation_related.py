@@ -107,6 +107,20 @@ class ShortsAndNavigationTests(unittest.TestCase):
         self.assertIn('"Наступні з плейлиста"', runtime)
         self.assertIn('"source": self._related_source', runtime)
 
+    def test_offline_web_destination_uses_local_search(self):
+        calls = []
+        manager = SimpleNamespace(current="audio",
+                                  screen_names=("search", "web", "shorts", "audio"))
+        root = SimpleNamespace(sm=manager, _active_tab="web")
+        go = isolate("main.py", "set_screen", {
+            "ma": SimpleNamespace(is_network_available=lambda: False,
+                                  apply_light_system_bars=lambda: calls.append("bars"))
+        })
+        go(root, "web")
+        self.assertEqual(manager.current, "search")
+        self.assertEqual(root._active_tab, "search")
+        self.assertEqual(calls, ["bars"])
+
     def test_swipe_navigation_is_bounded_and_directional(self):
         switch = isolate("main.py", "_switch_relative", {})
         module = ast.parse((ANDROID / "main.py").read_text(encoding="utf-8"))

@@ -2719,6 +2719,19 @@ class AudioPlayerScreen(Screen):
                 self._ensure_metadata_async(video_url)
             return
 
+        # A signed remote URL is not an offline audio file.
+        # Let the network-safe extractor wait or use a completed local cache.
+        try:
+            online = bool(ma.is_network_available())
+        except Exception:
+            online = True
+        if not online:
+            threading.Thread(
+                target=lambda: self._extract_and_start_gen(video_url, my_gen),
+                daemon=True, name="pymusic-offline-track",
+            ).start()
+            return
+
         # пробуємо взяти URL з кешу
         fast = self._url_cache.get(video_url)
         if fast and fast.get("audio_url"):
@@ -5652,8 +5665,18 @@ class AudioPlayerScreen(Screen):
             ma._mp_reset_release()
         except Exception:
             pass
-        # при повному рестарті (repeat) починаємо з 0
+        # Repeat must use the actual local file before a signed remote URL.
         self._resume_pos_ms = 0
+        self._bg_endguard_fired_gen = -1
+        if self._try_start_cached_audio(self._last_video_url, self._load_gen):
+            return
+        try:
+            online = bool(ma.is_network_available())
+        except Exception:
+            online = True
+        if not online:
+            self._extract_and_start_gen(self._last_video_url, self._load_gen)
+            return
         fast = self._url_cache.get(self._last_video_url)
         if fast and fast.get("audio_url"):
             self._stream_url = fast["audio_url"]

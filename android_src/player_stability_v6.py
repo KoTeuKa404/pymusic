@@ -178,6 +178,8 @@ def _install_now() -> bool:
             if not url:
                 return
             gen = int(getattr(self, "_load_gen", 0) or 0)
+            if self._network_wait_gen_v6 != gen or self._network_wait_url_v6 != url:
+                self._network_wait_pos_v6 = 0
             self._network_wait_url_v6 = url
             self._network_wait_gen_v6 = gen
             self._network_wait_pos_v6 = max(
@@ -203,11 +205,22 @@ def _install_now() -> bool:
                     if int(getattr(self, "_load_gen", -1)) != expected_gen:
                         self._network_waiting_v6 = False
                         return
-                    if not bool(getattr(self, "_playback_desired", True)):
+                    if (not bool(getattr(self, "_playback_desired", True))
+                            or bool(getattr(self, "_user_paused", False))):
                         self._network_waiting_v6 = False
                         return
                     if _network_available(media):
                         break
+                    # A download can finish just as connectivity is lost.
+                    # Prefer that completed file over waiting indefinitely.
+                    if not str(getattr(self, "_stream_url", "") or "").startswith("file://"):
+                        try:
+                            self._resume_pos_ms = int(self._network_wait_pos_v6 or 0)
+                            if self._try_start_cached_audio(expected_url, expected_gen):
+                                self._network_waiting_v6 = False
+                                return
+                        except Exception as exc:
+                            print("[STABILITY-V6] local wait fallback failed:", type(exc).__name__)
                     time.sleep(0.75)
 
                 saved_pos = int(getattr(self, "_network_wait_pos_v6", 0) or 0)
@@ -250,22 +263,39 @@ def _install_now() -> bool:
         def recover_network_safe(self, reason: str, pos: int, *, force_fresh: bool = False):
             ensure_network_state(self)
             if not _network_available(media):
-                # Critical rule: loss of connectivity must not reset the video,
-                # generation or UI. Preserve state and wait outside Kivy Clock.
-                self._playback_desired = True
-                self._user_paused = False
+                if not bool(getattr(self, "_playback_desired", False)) or bool(
+                    getattr(self, "_user_paused", False)
+                ):
+                    return None
+                # A stalled remote stream may already have a complete local
+                # copy. Preserve its position and switch without YouTube I/O.
+                url = str(getattr(self, "_last_video_url", "") or "")
+                source = str(getattr(self, "_stream_url", "") or "")
+                if url and not source.startswith("file://"):
+                    try:
+                        self._resume_pos_ms = current_position(self, pos)
+                        if self._try_start_cached_audio(url, self._load_gen):
+                            self._network_waiting_v6 = False
+                            print("[STABILITY-V6] recovered from local audio cache")
+                            return None
+                    except Exception as exc:
+                        print("[STABILITY-V6] local recovery failed:", type(exc).__name__)
+                # No completed local copy: wait without destroying the player.
+                # Never discard a local file merely because the network is down.
                 start_network_wait(self, pos)
                 return None
             return old_recover(self, reason, pos, force_fresh=force_fresh)
 
         def extract_gen_network_safe(self, video_url: str, gen=None, *, prefer_compat=None):
             ensure_network_state(self)
+            expected_gen = self._load_gen if gen is None else gen
+            if not self._is_current_gen(expected_gen):
+                return None
             if not _network_available(media):
                 # Offline files must play even when real connectivity is lost.
                 # Previously this wrapper returned before the core playback
                 # could resolve a complete locally cached audio track.
                 try:
-                    expected_gen = self._load_gen if gen is None else gen
                     if self._try_start_cached_audio(video_url, expected_gen):
                         return None
                 except Exception as exc:

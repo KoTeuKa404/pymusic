@@ -126,6 +126,57 @@ class ImageValidationTests(unittest.TestCase):
 
 
 class AudioCacheSchedulingTests(unittest.TestCase):
+    def test_repeat_prefers_complete_local_audio_over_remote_url(self):
+        tree = ast.parse((ROOT / "audio_screen.py").read_text(encoding="utf-8"))
+        method = next(node for node in ast.walk(tree)
+                      if isinstance(node, ast.FunctionDef) and node.name == "_restart_same")
+        calls = []
+        scope = {"ma": SimpleNamespace(
+            _mp_reset_release=lambda: calls.append("reset"),
+            is_network_available=lambda: False)}
+        exec(compile(ast.fix_missing_locations(ast.Module(body=[method], type_ignores=[])),
+                     "audio_screen.py", "exec"), scope)
+        owner = SimpleNamespace(
+            _playback_desired=True, _last_video_url="track", _load_gen=7,
+            _resume_pos_ms=5000, _bg_endguard_fired_gen=7,
+            _url_cache={"track": {"audio_url": "https://remote"}},
+            _try_start_cached_audio=lambda url, gen: calls.append((url, gen)) or True,
+        )
+        scope["_restart_same"](owner)
+        self.assertEqual(calls, ["reset", ("track", 7)])
+        self.assertEqual(owner._resume_pos_ms, 0)
+        self.assertEqual(owner._bg_endguard_fired_gen, -1)
+
+    def test_offline_recovery_switches_remote_stream_to_local_cache(self):
+        tree = ast.parse((ROOT / "player_stability_v6.py").read_text(encoding="utf-8"))
+        method = next(node for node in ast.walk(tree)
+                      if isinstance(node, ast.FunctionDef) and node.name == "recover_network_safe")
+        calls = []
+        scope = {
+            "ensure_network_state": lambda self: None,
+            "_network_available": lambda media: False,
+            "media": object(),
+            "current_position": lambda self, pos: pos,
+            "start_network_wait": lambda self, pos: calls.append(("wait", pos)),
+        }
+        exec(compile(ast.fix_missing_locations(ast.Module(body=[method], type_ignores=[])),
+                     "player_stability_v6.py", "exec"), scope)
+        owner = SimpleNamespace(
+            _playback_desired=True, _user_paused=False, _last_video_url="track",
+            _stream_url="https://remote", _load_gen=7, _network_waiting_v6=True,
+            _try_start_cached_audio=lambda url, gen: calls.append((url, gen)) or True,
+        )
+        scope["recover_network_safe"](owner, "stall", 12000, force_fresh=True)
+        self.assertEqual(calls, [("track", 7)])
+        self.assertEqual(owner._resume_pos_ms, 12000)
+        self.assertFalse(owner._network_waiting_v6)
+        owner._try_start_cached_audio = lambda url, gen: False
+        scope["recover_network_safe"](owner, "stall", 13000)
+        self.assertEqual(calls[-1], ("wait", 13000))
+        owner._user_paused = True
+        scope["recover_network_safe"](owner, "stall", 14000)
+        self.assertEqual(calls[-1], ("wait", 13000))
+
     def test_runtime_patch_preserves_generation_aware_scheduler(self):
         tree = ast.parse((ROOT / "pymusic_runtime_patch.py").read_text(encoding="utf-8"))
         assignments = [node for node in ast.walk(tree) if isinstance(node, ast.Assign)]

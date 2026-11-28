@@ -1226,6 +1226,14 @@ class RootLayout(MDBoxLayout):
             return self._switch_relative(1)
         if name == "swipe_right":
             return self._switch_relative(-1)
+        if name == "web":
+            # The browsing side remains usable offline via the local search,
+            # history and favorites screen instead of an empty native WebView.
+            try:
+                if not ma.is_network_available():
+                    name = "search"
+            except Exception:
+                pass
         if name not in self.sm.screen_names:
             return
         # ScreenManager calls on_pre_leave/on_pre_enter itself. Let each screen
@@ -1241,9 +1249,9 @@ class RootLayout(MDBoxLayout):
             # On Android the decorated hide() can otherwise run after show(),
             # exposing a blank Kivy page while consuming all touches.
             self.sm.get_screen(previous)._keep_webview_on_leave = True
-        if previous == "shorts" and name == "web":
-            # Both screens share one browser. Returning to Web resets the
-            # Shorts player to normal YouTube browsing.
+        if previous == "shorts":
+            # Reset the shared browser even if the user returns via PyMusic
+            # or the offline search screen rather than directly to YouTube.
             self.sm.get_screen("web")._reset_after_shorts = True
         self.sm.current = name
         try:

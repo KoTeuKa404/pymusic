@@ -87,6 +87,38 @@ def _png_rgba_alpha_bounds(path: Path):
 
 
 class NativeLayerAndNotificationTests(unittest.TestCase):
+    def test_webview_show_recovers_blank_page_and_z_order(self):
+        events = []
+        class FakeView:
+            VISIBLE = 0
+            def getVisibility(self):
+                return 0
+            def setVisibility(self, value):
+                events.append(("visible", value))
+            def bringToFront(self):
+                events.append("front")
+        browser = SimpleNamespace(
+            getLayoutParams=lambda: SimpleNamespace(bottomMargin=12),
+            setLayoutParams=lambda lp: None,
+            bringToFront=lambda: events.append("browser-front"),
+            getUrl=lambda: "about:blank",
+            loadUrl=lambda url: events.append(url),
+        )
+        ns = {"_webview_container": FakeView(), "_webview": browser,
+              "_webview_shown": True, "View": FakeView,
+              "webview_create": lambda: None, "cast": lambda cls, obj: obj,
+              "log": lambda message: None}
+        show = isolate("media_android.py", "webview_show", ns)
+        show()
+        self.assertIn("front", events)
+        self.assertIn("browser-front", events)
+        self.assertIn("https://m.youtube.com/", events)
+        events.clear()
+        browser.getUrl = lambda: "https://m.youtube.com/results?search_query=music"
+        show()
+        self.assertIn("browser-front", events)
+        self.assertNotIn("https://m.youtube.com/", events)
+
     def test_native_webview_hide_repairs_stale_python_flag(self):
         events = []
         visible = SimpleNamespace(value=0)
