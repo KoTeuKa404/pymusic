@@ -78,6 +78,61 @@ class ShortsAndNavigationTests(unittest.TestCase):
         self.assertEqual(len(cards), 1)
         self.assertEqual(cards[0][0], "https://www.youtube.com/shorts/abc123def45")
 
+    def test_mix_opens_playlist_from_web_and_pasted_link(self):
+        from urllib.parse import urlparse, parse_qs
+        url = "https://m.youtube.com/watch?v=abc123def45&list=RDabc123def45&start_radio=1"
+        calls = []
+        canonical = "https://www.youtube.com/watch?v=abc123def45"
+        player = SimpleNamespace(open_playlist=lambda *a, **kw: calls.append((a, kw)))
+        scope = {"urlparse": urlparse, "parse_qs": parse_qs, "re": re,
+                 "_pymusic_mix_video_url": lambda value: (canonical, "abc123def45"),
+                 "Clock": SimpleNamespace(schedule_once=lambda f, dt=0: f(dt))}
+        web = isolate("main.py", "_webview_play", dict(scope))
+        web(SimpleNamespace(manager=SimpleNamespace(get_screen=lambda name: player)), url)
+        fetch = isolate("main.py", "_fetch_results_thread", dict(scope))
+        fetch(player, url)
+        self.assertEqual(len(calls), 2)
+        for args, kwargs in calls:
+            self.assertEqual(args[0], canonical + "&list=RDabc123def45")
+            self.assertEqual(kwargs["start_video_id"], "abc123def45")
+            self.assertEqual(kwargs["fallback_url"], canonical)
+
+    def test_mix_queue_reads_only_matching_playlist_panel(self):
+        scope = {"Any": object, "re": re,
+                 "_text": lambda node: (node or {}).get("simpleText", "") if isinstance(node, dict) else str(node or ""),
+                 "_channel": lambda node: "Artist", "_duration": lambda node: "3:30"}
+        isolate("related_videos.py", "_path", scope)
+        parse = isolate("related_videos.py", "_mix_panel_entries", scope)
+        def row(vid):
+            return {"playlistPanelVideoRenderer": {"videoId": vid, "title": {"simpleText": vid}}}
+        def panel(list_id, rows):
+            return {"playlistPanelRenderer": {"playlistId": list_id, "contents": rows}}
+        data = {"wrong": panel("RDother", [row("zzz123def45")]),
+                "real": panel("RDabc123def45", [row("abc123def45"), row("aaa123def45"), row("abc123def45")])}
+        self.assertEqual([e["id"] for e in parse(data, "RDabc123def45")["entries"]],
+                         ["abc123def45", "aaa123def45"])
+        self.assertEqual(parse(data, "RDmissing"), {})
+        desktop = {"contents": {"twoColumnWatchNextResults": {"playlist": {"playlist":
+            {"playlistId": "RDabc123def45", "contents": [row("abc123def45"), row("aaa123def45")]}}}}}
+        self.assertEqual(len(parse(desktop, "RDabc123def45")["entries"]), 2)
+
+    def test_watch_next_continuation_uses_feed_token_not_comment_token(self):
+        scope = {"Any": object}
+        token = isolate("related_videos.py", "_continuation_token", scope)
+        roots = isolate("related_videos.py", "_next_page_roots", scope)
+        def item(value):
+            return {"continuationItemRenderer": {"continuationEndpoint": {
+                "continuationCommand": {"token": value}}}}
+        data = {"onResponseReceivedEndpoints": [
+            {"appendContinuationItemsAction": {"targetId": "comments-section",
+                                               "continuationItems": [item("comments")]}},
+            {"appendContinuationItemsAction": {"targetId": "watch-next-feed",
+                                               "continuationItems": [item("next-page")]}}
+        ]}
+        self.assertEqual(token(roots(data)), "next-page")
+        self.assertEqual(token([{"menu": item("unrelated")}]), "")
+        self.assertEqual(token([]), "")
+
     def test_watch_next_is_not_a_search_feed(self):
         scope = {"Any": object}
         isolate("related_videos.py", "_path", scope)

@@ -387,6 +387,7 @@ def _collect_renderers(
             renderer = node.get(key)
             if isinstance(renderer, dict):
                 add(str(renderer.get("videoId") or ""), renderer)
+                return
 
         lockup = node.get("lockupViewModel")
         if isinstance(lockup, dict):
@@ -398,6 +399,7 @@ def _collect_renderers(
                     str(lockup.get("contentId") or lockup.get("videoId") or ""),
                     lockup,
                 )
+            return
 
         # Keep walking because shelves/continuation wrappers contain the cards.
         for value in node.values():
@@ -449,7 +451,28 @@ def _related_roots(data: Any) -> list[Any]:
     for parts in direct_paths:
         value = _path(data, *parts)
         if value is not None:
-            roots.append(value)
+            if parts[1] == "singleColumnWatchNextResults" and isinstance(value, list):
+                for node in value:
+                    if not isinstance(node, dict):
+                        continue
+                    section = node.get("itemSectionRenderer") or {}
+                    label = (str(section.get("targetId") or "") + " " +
+                             str(section.get("sectionIdentifier") or "")).lower()
+                    contents = section.get("contents") or []
+                    if "comment" in label or "playlist" in label:
+                        continue
+                    if ("related" in label or "watch-next" in label or any(
+                            isinstance(item, dict) and any(k in item for k in (
+                                "videoWithContextRenderer", "compactVideoRenderer", "lockupViewModel"
+                            )) for item in contents)):
+                        roots.append(contents)
+                    elif any(k in node for k in (
+                        "videoWithContextRenderer", "compactVideoRenderer", "lockupViewModel",
+                        "continuationItemRenderer",
+                    )):
+                        roots.append(node)
+            else:
+                roots.append(value)
 
     if roots:
         return roots
@@ -550,16 +573,13 @@ def _headers_for(profile: dict[str, Any]) -> dict[str, str]:
 def _watch_bootstrap(
     client: httpx.Client,
     video_id: str,
+    playlist_id: str = "",
 ) -> tuple[dict[str, Any], dict[str, Any] | None, str]:
     """Return (ytcfg, ytInitialData, raw_text) from the same watch page."""
-    url = "https://www.youtube.com/watch?" + urllib.parse.urlencode(
-        {
-            "v": video_id,
-            "hl": "uk",
-            "gl": "UA",
-            "persist_hl": "1",
-        }
-    )
+    query = {"v": video_id, "hl": "uk", "gl": "UA", "persist_hl": "1"}
+    if playlist_id:
+        query["list"] = playlist_id
+    url = "https://www.youtube.com/watch?" + urllib.parse.urlencode(query)
     response = client.get(url)
     response.raise_for_status()
     text = response.text
@@ -682,11 +702,73 @@ def _merge_page_config(
     return context, visitor, api_key
 
 
+def _continuation_token(roots: list[Any]) -> str:
+    """Only read feed continuation items, not chips, comments or menu commands."""
+    def scan(node):
+        if isinstance(node, list):
+            for child in reversed(node):
+                token = scan(child)
+                if token:
+                    return token
+        elif isinstance(node, dict):
+            item = node.get("continuationItemRenderer")
+            if isinstance(item, dict):
+                endpoint = item.get("continuationEndpoint") or {}
+                command = endpoint.get("continuationCommand") or {}
+                token = command.get("token")
+                if isinstance(token, str) and 0 < len(token) <= 32768:
+                    return token
+            for key in ("results", "contents", "items", "itemSectionRenderer",
+                        "secondaryResults", "continuationItems"):
+                if key in node:
+                    token = scan(node[key])
+                    if token:
+                        return token
+        return ""
+    for root in roots:
+        token = scan(root)
+        if token:
+            return token
+    return ""
+
+
+def _next_page_roots(data: Any) -> list[Any]:
+    """Continuation responses contain append commands rather than watch roots."""
+    if not isinstance(data, dict):
+        return []
+    roots = []
+    for field in ("onResponseReceivedEndpoints", "onResponseReceivedActions",
+                  "onResponseReceivedCommands"):
+        for item in data.get(field) or []:
+            if not isinstance(item, dict):
+                continue
+            for key in ("appendContinuationItemsAction", "reloadContinuationItemsCommand"):
+                command = item.get(key) or {}
+                target = str(command.get("targetId") or "").lower()
+                if "comment" in target or "playlist" in target:
+                    continue
+                contents = command.get("continuationItems")
+                if isinstance(contents, list):
+                    roots.append(contents)
+    for key in ("watchNextContinuation", "itemSectionContinuation",
+                "secondaryResultsContinuation"):
+        value = (data.get("continuationContents") or {}).get(key) or {}
+        if isinstance(value.get("contents"), list):
+            roots.append(value["contents"])
+    return roots
+
+
+def _make_page(items, roots, endpoint, headers, context):
+    token = _continuation_token(roots)
+    return items, ({"token": token, "endpoint": endpoint,
+                    "headers": dict(headers), "context": context} if token else None)
+
+
 def _fetch_next_for_profile(
     profile: dict[str, Any],
     video_id: str,
     limit: int,
-) -> list[dict[str, Any]]:
+):
     headers = _headers_for(profile)
     timeout = httpx.Timeout(9.0, connect=7.0)
 
@@ -738,7 +820,7 @@ def _fetch_next_for_profile(
                 f"returned={len(items)}"
             )
             if items:
-                return items
+                return _make_page(items, _related_roots(data), endpoint, api_headers, context)
         except Exception as exc:
             print(
                 f"[RELATED] {profile.get('name')} youtubei/next failed: {exc}"
@@ -752,9 +834,133 @@ def _fetch_next_for_profile(
                 f"[RELATED] {profile.get('name')} ytInitialData returned={len(items)}"
             )
             if items:
-                return items
+                return _make_page(items, _related_roots(initial), endpoint, api_headers, context)
 
-    return []
+    return [], None
+
+
+def _mix_panel_entries(data: Any, playlist_id: str) -> dict[str, Any]:
+    """Read the actual watch-page queue, never its recommendations or search."""
+    panel = None
+    def find(node):
+        if isinstance(node, dict):
+            candidate = node.get("playlistPanelRenderer")
+            if isinstance(candidate, dict):
+                if str(candidate.get("playlistId") or "") == playlist_id:
+                    return candidate
+            for value in node.values():
+                result = find(value)
+                if result is not None:
+                    return result
+        elif isinstance(node, list):
+            for value in node:
+                result = find(value)
+                if result is not None:
+                    return result
+        return None
+    # Desktop places the panel directly in watch-next.playlist.playlist.
+    direct = _path(data, "contents", "twoColumnWatchNextResults", "playlist", "playlist")
+    if (isinstance(direct, dict)
+            and str(direct.get("playlistId") or "") == playlist_id):
+        panel = direct
+    else:
+        panel = find(data)
+    if not panel:
+        return {}
+    entries, seen = [], set()
+    for node in panel.get("contents") or []:
+        if not isinstance(node, dict):
+            continue
+        row = node.get("playlistPanelVideoRenderer") or {}
+        vid = str(row.get("videoId") or "")
+        if not re.fullmatch(r"[A-Za-z0-9_-]{11}", vid) or vid in seen:
+            continue
+        seen.add(vid)
+        entries.append({
+            "id": vid, "url": f"https://www.youtube.com/watch?v={vid}",
+            "title": _text(row.get("title")),
+            "channel": _channel(row), "duration_string": _duration(row),
+            "thumbnail": f"https://i.ytimg.com/vi/{vid}/mqdefault.jpg",
+        })
+        if len(entries) >= 100:
+            break
+    return {"title": _text(panel.get("title")) or "Мікс", "entries": entries}
+
+
+def fetch_mix_playlist(seed: str, playlist_id: str) -> dict[str, Any]:
+    if not re.fullmatch(r"[A-Za-z0-9_-]{11}", seed or "") or not re.fullmatch(
+            r"RD[A-Za-z0-9_-]{1,160}", playlist_id or ""):
+        return {}
+    for profile in _client_profiles():
+        headers = _headers_for(profile)
+        try:
+            with httpx.Client(headers=headers, timeout=httpx.Timeout(9.0, connect=7.0),
+                              follow_redirects=True) as client:
+                config, initial, _raw = _watch_bootstrap(client, seed, playlist_id)
+                result = _mix_panel_entries(initial, playlist_id)
+                if len(result.get("entries") or []) >= 2:
+                    return result
+                context, visitor, api_key = _merge_page_config(profile, config)
+                headers["X-YouTube-Client-Version"] = str(context["client"].get("clientVersion") or "")
+                if visitor:
+                    headers["X-Goog-Visitor-Id"] = visitor
+                endpoint = "https://www.youtube.com/youtubei/v1/next?prettyPrint=false"
+                if api_key:
+                    endpoint += "&" + urllib.parse.urlencode({"key": api_key})
+                response = client.post(endpoint, headers=headers, json={
+                    "context": context, "videoId": seed, "playlistId": playlist_id,
+                })
+                response.raise_for_status()
+                result = _mix_panel_entries(response.json(), playlist_id)
+                if len(result.get("entries") or []) >= 2:
+                    return result
+        except Exception as exc:
+            print("[MIX] watch-next panel unavailable:", type(exc).__name__)
+    return {}
+
+
+def fetch_related_page(video_url: str, continuation=None, limit: int = 64):
+    """Fetch only YouTube watch-next pages; tokens retain the original client context."""
+    limit = max(1, min(int(limit or 64), 100))
+    current_id = _video_id(video_url)
+    if not current_id:
+        return [], None
+    if continuation:
+        token = str(continuation.get("token") or "")
+        endpoint = str(continuation.get("endpoint") or "")
+        parsed = urllib.parse.urlparse(endpoint)
+        if (not token or len(token) > 32768 or parsed.scheme != "https"
+                or parsed.hostname not in ("www.youtube.com", "youtube.com", "m.youtube.com")
+                or parsed.path != "/youtubei/v1/next"):
+            return [], None
+        headers = continuation["headers"]
+        context = continuation["context"]
+        with httpx.Client(timeout=httpx.Timeout(9.0, connect=7.0), follow_redirects=False) as client:
+            response = client.post(endpoint, headers=headers, json={
+                "context": context, "continuation": token,
+            })
+            response.raise_for_status()
+            data = response.json()
+        roots = _next_page_roots(data)
+        output, seen = [], set()
+        for root in roots:
+            for item in _collect_renderers(root, current_id, limit):
+                vid = item["video_id"]
+                if vid not in seen:
+                    seen.add(vid)
+                    output.append(item)
+        items, next_state = _make_page(output[:limit], roots, endpoint, headers, context)
+        if next_state and next_state["token"] == token:
+            next_state = None
+        return items, next_state
+    for profile in _client_profiles():
+        try:
+            items, state = _fetch_next_for_profile(profile, current_id, limit)
+            if items:
+                return items, state
+        except Exception as exc:
+            print(f"[RELATED] watch-next profile failed: {type(exc).__name__}")
+    return [], None
 
 
 def fetch_related_videos(
@@ -769,24 +975,5 @@ def fetch_related_videos(
     existing player call sites, but they are intentionally not used for search.
     """
     del title, channel
-
-    limit = max(1, min(int(limit or 8), 16))
-    current_id = _video_id(video_url)
-    if not current_id:
-        print("[RELATED] invalid current YouTube URL:", video_url)
-        return []
-
-    for profile in _client_profiles():
-        try:
-            items = _fetch_next_for_profile(profile, current_id, limit)
-            if items:
-                return items[:limit]
-        except Exception as exc:
-            print(
-                f"[RELATED] watch-next profile {profile.get('name')} failed: {exc}"
-            )
-
-    print(
-        f"[RELATED] YouTube watch-next returned no related videos for {current_id}"
-    )
-    return []
+    items, _state = fetch_related_page(video_url, limit=max(1, min(int(limit or 8), 100)))
+    return items
