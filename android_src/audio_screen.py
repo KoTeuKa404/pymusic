@@ -542,11 +542,13 @@ def _player_likes_reset_on_change(owner):
 
 
 def _pymusic_mix_video_url(value):
-    """Treat YouTube RD/start_radio watch URLs as a single video."""
+    """Extract the seed from a genuine radio URL for single-track decoding."""
     try:
         parsed = urllib.parse.urlparse(str(value or "").strip())
-        host = (parsed.netloc or "").lower()
-        if "youtube.com" not in host and "youtu.be" not in host:
+        host = (parsed.hostname or "").lower()
+        if parsed.scheme != "https" or host not in (
+            "youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com", "youtu.be"
+        ):
             return None
         query = urllib.parse.parse_qs(parsed.query or "")
         playlist_id = str((query.get("list") or [""])[0] or "")
@@ -554,7 +556,7 @@ def _pymusic_mix_video_url(value):
         video_id = str((query.get("v") or [""])[0] or "")
         if not video_id and "youtu.be" in host:
             video_id = (parsed.path or "").strip("/").split("/")[0]
-        if (playlist_id.upper().startswith("RD") or radio == "1") and video_id:
+        if (playlist_id.upper().startswith("RD") or radio == "1") and re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id):
             return f"https://www.youtube.com/watch?v={video_id}", video_id
     except Exception:
         pass
@@ -1524,6 +1526,12 @@ class AudioPlayerScreen(Screen):
         inner._pymusic_touch_ownership_bound = True
         inner._pymusic_window_input_handlers = (touch_down, touch_up, window_down)
         inner.bind(on_touch_down=touch_down, on_touch_up=touch_up)
+        def near_bottom(widget, value):
+            if (value <= 0.12 and self._is_screen_active()
+                    and not getattr(self, "_similar_collapsed", False)
+                    and getattr(self, "_related_page_state", None)):
+                self._load_more_related()
+        inner.bind(scroll_y=near_bottom)
         Window.bind(on_touch_down=window_down, on_touch_up=touch_up)
 
     def _set_scrubbing(self, active: bool):
@@ -2778,6 +2786,9 @@ class AudioPlayerScreen(Screen):
                     Clock.schedule_once(lambda _dt, popup=sheet: popup.dismiss(), 0)
         self._current_video_url_v4 = canonical
         self._current_related_url_v4 = ""
+        self._related_page_state = None
+        self._related_page_tokens = set()
+        self._related_page_status = "loading"
         self._current_auto_next_pending_v4 = False
         self._current_comments_url_v4 = ""
         self._current_comments_v4 = []
@@ -3530,7 +3541,7 @@ class AudioPlayerScreen(Screen):
             self._current_v4_render_signature = None
             return
 
-        related = list(getattr(self, "_related_items", []) or [])[:8]
+        related = list(getattr(self, "_related_items", []) or [])[:120]
         signature = (
             url,
             tuple(
@@ -3549,9 +3560,17 @@ class AudioPlayerScreen(Screen):
 
         previous_signature = getattr(self, "_current_v4_render_signature", None)
         self._current_v4_render_signature = signature
-        listing.clear_widgets()
+        old_y = float(scroll.scroll_y)
+        old_range = max(0.0, float(listing.height) - float(scroll.height))
+        append_only = bool(previous_signature and previous_signature[0] == url
+                           and previous_signature[1]
+                           and signature[1][:len(previous_signature[1])] == previous_signature[1]
+                           and len(signature[1]) > len(previous_signature[1]))
+        if not append_only:
+            listing.clear_widgets()
         if related:
-            for index, item in enumerate(related):
+            start = len(previous_signature[1]) if append_only else 0
+            for index, item in enumerate(related[start:], start):
                 try:
                     listing.add_widget(self._make_similar_row(index, item))
                 except Exception as exc:
@@ -3571,14 +3590,19 @@ class AudioPlayerScreen(Screen):
                     listing.add_widget(row)
         else:
             listing.add_widget(_current_make_label(
-                "Завантаження рекомендацій…", height=54,
+                ("Рекомендації недоступні" if getattr(self, "_related_page_status", "") == "failed"
+                 else "Завантаження рекомендацій…"), height=54,
                 font_size="13sp", color=(0.48, 0.48, 0.48, 1),
             ))
 
         # Reset only after the actual current-video/related list changed.
-        if previous_signature != signature:
+        if previous_signature != signature and not append_only:
             scroll.scroll_y = 1.0
         self._current_apply_height(scroll, listing)
+        if append_only:
+            new_range = max(0.0, float(listing.height) - float(scroll.height))
+            if new_range:
+                scroll.scroll_y = max(0.0, min(1.0, 1.0 - (1.0 - old_y) * old_range / new_range))
         for delay in (0.04, 0.14):
             Clock.schedule_once(
                 lambda _dt, s=scroll, l=listing: self._current_apply_height(s, l),
@@ -3651,30 +3675,37 @@ class AudioPlayerScreen(Screen):
                 return self._current_play_related_item( self._related_items[0])
             Clock.schedule_once(lambda _dt: self._render_current_lower_v4(), 0)
             return True
-        if url in self._current_related_inflight_v4:
+        gen = int(getattr(self, "_load_gen", -1))
+        request_key = (url, gen)
+        if request_key in self._current_related_inflight_v4:
             return True
-        self._current_related_inflight_v4.add(url)
+        self._current_related_inflight_v4.add(request_key)
+        self._related_page_status = "loading"
         title = str(getattr(self, "_title", "") or "")
         channel = str(getattr(self, "_channel", "") or "")
         print(f"[CURRENT-V4] related fetch url={url!r} title={title!r} channel={channel!r}")
 
         def job():
-            items = []
+            items, page_state = [], None
             try:
-                from related_videos import fetch_related_videos
-                items = fetch_related_videos(url, title, channel, limit=8) or []
+                from related_videos import fetch_related_page
+                items, page_state = fetch_related_page(url)
             except Exception as exc:
-                print("[CURRENT-V4] related fetch failed:", exc)
-            if not items:
-                items = self._current_fallback_search( url, title, channel)
+                print("[CURRENT-V4] related fetch failed:", type(exc).__name__)
+            if _current_video_url_of(self) != url or not self._is_current_gen(gen):
+                self._current_related_inflight_v4.discard(request_key)
+                return
             try:
                 normalized = self._normalize_related(items or [])
             except Exception:
                 normalized = []
-            self._current_related_inflight_v4.discard(url)
-            if _current_video_url_of(self) != url:
+            self._current_related_inflight_v4.discard(request_key)
+            if not self._is_current_gen(gen):
                 return
-            self._related_items = normalized[:8]
+            self._related_items = normalized[:120]
+            self._related_page_state = page_state
+            self._related_page_tokens = set()
+            self._related_page_status = "ready" if normalized else "failed"
             self._current_related_url_v4 = url
             print(f"[CURRENT-V4] related applied count={len(self._related_items)} url={url!r}")
 
@@ -3694,6 +3725,46 @@ class AudioPlayerScreen(Screen):
 
         threading.Thread(target=job, name="pymusic-current-related-v4", daemon=True).start()
         return True
+
+    def _load_more_related(self):
+        state = getattr(self, "_related_page_state", None)
+        url = _current_video_url_of(self)
+        gen = int(getattr(self, "_load_gen", -1))
+        if (not state or not url or self._current_related_url_v4 != url
+                or len(self._related_items) >= 120):
+            return
+        token = state.get("token")
+        key = (url, gen)
+        if (not token or token in self._related_page_tokens
+                or key in self._current_related_inflight_v4):
+            return
+        if not ma.is_network_available():
+            return
+        self._current_related_inflight_v4.add(key)
+        def job():
+            try:
+                from related_videos import fetch_related_page
+                items, next_state = fetch_related_page(url, state)
+            except Exception as exc:
+                print("[RELATED] continuation failed:", type(exc).__name__)
+                self._current_related_inflight_v4.discard(key)
+                return
+            def apply(_dt):
+                try:
+                    if not self._is_current_gen(gen) or _current_video_url_of(self) != url:
+                        return
+                    self._related_page_tokens.add(token)
+                    combined = self._normalize_related(list(self._related_items) + items)
+                    self._related_items = combined[:120]
+                    self._related_page_state = (
+                        next_state if next_state and next_state.get("token") not in self._related_page_tokens
+                        and len(combined) < 120 else None
+                    )
+                    self._render_current_lower_v4()
+                finally:
+                    self._current_related_inflight_v4.discard(key)
+            Clock.schedule_once(apply, 0)
+        threading.Thread(target=job, name="pymusic-related-page", daemon=True).start()
 
     def open_comments_sheet(self):
         """Mobile-style bottom sheet: comments are requested on tap only."""
@@ -4089,10 +4160,8 @@ class AudioPlayerScreen(Screen):
         if published and published != self._published_date:
             self._published_date = published
             updated = True
-        related = info.get("related_videos") or []
-        if related:
-            self._related_items = self._normalize_related(related)
-            Clock.schedule_once(lambda dt: self._render_similar_ui(), 0)
+        # Recommendations are owned exclusively by the current watch-next feed.
+        # Metadata refreshes must never replace it with a different source.
         if updated:
             if self._last_video_url:
                 upsert_recent(
@@ -5558,12 +5627,7 @@ class AudioPlayerScreen(Screen):
             if published and published != self._published_date:
                 self._published_date = published
                 updated_meta = True
-            related = info.get("related_videos") or []
-            self._related_items = self._normalize_related(related)
-            # Rendering related thumbnails starts 8 concurrent image fetches.
-            # Never compete with the current audio's native prepareAsync().
-            if getattr(self, "_audio_ready_for_extras_gen", -1) == gen:
-                Clock.schedule_once(lambda dt: self._render_similar_ui(), 0)
+            # The dedicated watch-next worker owns recommendation cards and pages.
 
             if not self._thumb:
                 self._thumb = info.get("thumb") or ""
@@ -6143,7 +6207,7 @@ class AudioPlayerScreen(Screen):
                     "published_text": published_text,
                 }
             )
-            if len(out) >= 12:
+            if len(out) >= 120:
                 break
         return out
 

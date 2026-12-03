@@ -78,6 +78,42 @@ class ShortsAndNavigationTests(unittest.TestCase):
         self.assertEqual(len(cards), 1)
         self.assertEqual(cards[0][0], "https://www.youtube.com/shorts/abc123def45")
 
+    def test_mix_opens_playlist_from_web_and_pasted_link(self):
+        from urllib.parse import urlparse, parse_qs
+        url = "https://m.youtube.com/watch?v=abc123def45&list=RDabc123def45&start_radio=1"
+        calls = []
+        canonical = "https://www.youtube.com/watch?v=abc123def45"
+        player = SimpleNamespace(open_playlist=lambda *a, **kw: calls.append((a, kw)))
+        scope = {"urlparse": urlparse, "parse_qs": parse_qs, "re": re,
+                 "_pymusic_mix_video_url": lambda value: (canonical, "abc123def45"),
+                 "Clock": SimpleNamespace(schedule_once=lambda f, dt=0: f(dt))}
+        web = isolate("main.py", "_webview_play", dict(scope))
+        web(SimpleNamespace(manager=SimpleNamespace(get_screen=lambda name: player)), url)
+        fetch = isolate("main.py", "_fetch_results_thread", dict(scope))
+        fetch(player, url)
+        self.assertEqual(len(calls), 2)
+        for args, kwargs in calls:
+            self.assertEqual(args[0], canonical + "&list=RDabc123def45")
+            self.assertEqual(kwargs["start_video_id"], "abc123def45")
+            self.assertEqual(kwargs["fallback_url"], canonical)
+
+    def test_watch_next_continuation_uses_feed_token_not_comment_token(self):
+        scope = {"Any": object}
+        token = isolate("related_videos.py", "_continuation_token", scope)
+        roots = isolate("related_videos.py", "_next_page_roots", scope)
+        def item(value):
+            return {"continuationItemRenderer": {"continuationEndpoint": {
+                "continuationCommand": {"token": value}}}}
+        data = {"onResponseReceivedEndpoints": [
+            {"appendContinuationItemsAction": {"targetId": "comments-section",
+                                               "continuationItems": [item("comments")]}},
+            {"appendContinuationItemsAction": {"targetId": "watch-next-feed",
+                                               "continuationItems": [item("next-page")]}}
+        ]}
+        self.assertEqual(token(roots(data)), "next-page")
+        self.assertEqual(token([{"menu": item("unrelated")}]), "")
+        self.assertEqual(token([]), "")
+
     def test_watch_next_is_not_a_search_feed(self):
         scope = {"Any": object}
         isolate("related_videos.py", "_path", scope)

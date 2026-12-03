@@ -369,6 +369,8 @@ def _patch_audio_screen() -> bool:
             if not on_kivy_thread():
                 Clock.schedule_once(lambda _dt: render_similar(self, force=force), 0)
                 return None
+            if getattr(self, "_pymusic_current_related_v4", False):
+                return old_render_similar(self, force=force)
             ensure_state(self)
             listing = self.ids.get("similar_list")
             if listing is None:
@@ -513,6 +515,9 @@ def _patch_audio_screen() -> bool:
             delay=0.7,
             force=False,
         ):
+            if getattr(self, "_pymusic_current_related_v4", False):
+                # Avoid a second legacy worker overwriting the paginated feed.
+                return self._ensure_related_current_v4(force=False)
             ensure_state(self)
             video_url = str(video_url or "")
             if not video_url:

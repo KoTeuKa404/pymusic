@@ -393,9 +393,15 @@ class YoutubeSearchScreen(MDScreen):
         mix = _pymusic_mix_video_url(query)
         if mix is not None:
             canonical, video_id = mix
+            list_id = (parse_qs(parsed.query).get("list") or [""])[0]
+            if not list_id.upper().startswith("RD"):
+                list_id = "RD" + video_id
+            mix_url = f"{canonical}&list={list_id}"
             Clock.schedule_once(
-                lambda _dt: self.play_audio(canonical, f"Video {video_id}", "", ""),
-                0,
+                lambda _dt: self.open_playlist(
+                    mix_url, "Мікс", start_video_id=video_id,
+                    fallback_url=canonical,
+                ), 0,
             )
             return
         video_id = None
@@ -629,7 +635,9 @@ class YoutubeSearchScreen(MDScreen):
                     seed = _extract_vid_from_any(fallback_url or "")
                 if not seed:
                     seed = _extract_vid_from_any(playlist_url)
-                if not seed:
+                if not seed and re.fullmatch(r"RD[A-Za-z0-9_-]{11}", playlist_id):
+                    seed = playlist_id[2:]
+                if not re.fullmatch(r"[A-Za-z0-9_-]{11}", seed):
                     return None
                 mix_watch_url = f"https://www.youtube.com/watch?v={seed}&list={playlist_id}"
 
@@ -686,12 +694,12 @@ class YoutubeSearchScreen(MDScreen):
                 'playlistend': 250,
             }
             with YoutubeDL(opts) as ydl:
-                info = ydl.extract_info(playlist_url, download=False)
+                info = ydl.extract_info(playlist_url, download=False) or {}
                 entries = info.get('entries') or []
                 playlist_id = _playlist_id_from_url(playlist_url)
-                if len(entries) < 2:
+                if len(entries) < 2 and not playlist_id.startswith("RD"):
                     try:
-                        # Fallback для міксів/нестабільних playlist endpoint.
+                        # Fallback for ordinary unstable playlist endpoints.
                         opts2 = {
                             'quiet': True,
                             'logger': YDLLogger(),
@@ -766,11 +774,13 @@ class YoutubeSearchScreen(MDScreen):
 
                     if not vid:
                         vid = _extract_vid_from_any(url)
-                    if not vid:
+                    if not re.fullmatch(r"[A-Za-z0-9_-]{11}", vid or ""):
                         missing_vid += 1
-
-                    if not url:
                         continue
+                    if vid in track_ids:
+                        continue
+                    # The queue stores single-video URLs, not nested radio links.
+                    url = f"https://www.youtube.com/watch?v={vid}"
 
                     title = e.get("title") or e.get("fulltitle") or ""
                     channel = e.get("uploader") or e.get("channel") or e.get("uploader_id") or ""
@@ -828,11 +838,11 @@ class YoutubeSearchScreen(MDScreen):
                 print("[PLAYLIST] extract traceback:\n" + traceback.format_exc())
             except Exception:
                 pass
-            if fallback_url:
+            if fallback_url and not already_started:
                 Clock.schedule_once(lambda dt: self._open_single_on_ui(fallback_url), 0)
             return
         if not tracks:
-            if fallback_url:
+            if fallback_url and not already_started:
                 Clock.schedule_once(lambda dt: self._open_single_on_ui(fallback_url), 0)
             return
         start_index = 0
@@ -968,7 +978,6 @@ class YoutubeWebScreen(MDScreen):
         try:
             if not url:
                 return
-            from urllib.parse import urlparse
             parsed = urlparse(str(url))
             if (
                 parsed.hostname in ("youtube.com", "www.youtube.com", "m.youtube.com")
@@ -980,19 +989,17 @@ class YoutubeWebScreen(MDScreen):
                 return
             mix = _pymusic_mix_video_url(url)
             if mix is not None:
-                canonical, _video_id = mix
-                audio = self.manager.get_screen("audio")
-                audio.play_audio(canonical, clear_playlist=True)
-                app = App.get_running_app()
-                root = getattr(app, "root", None)
-                if root is not None and hasattr(root, "open_audio"):
-                    root.open_audio()
-                elif self.manager is not None:
-                    self.manager.current = "audio"
+                canonical, video_id = mix
+                list_id = (parse_qs(parsed.query).get("list") or [""])[0]
+                if not list_id.upper().startswith("RD"):
+                    list_id = "RD" + video_id
+                self.manager.get_screen("search").open_playlist(
+                    f"{canonical}&list={list_id}", "Мікс",
+                    start_video_id=video_id, fallback_url=canonical,
+                )
                 return
             # якщо це watch/browse з playlist/album - відкриваємо чергу і стартуємо з поточного відео
             try:
-                from urllib.parse import urlparse, parse_qs
                 parsed = urlparse(url)
                 q = parse_qs(parsed.query)
                 playlist_id = (q.get("list") or [None])[0]
