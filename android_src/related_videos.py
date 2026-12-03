@@ -858,7 +858,13 @@ def _mix_panel_entries(data: Any, playlist_id: str) -> dict[str, Any]:
                 if result is not None:
                     return result
         return None
-    panel = find(data)
+    # Desktop places the panel directly in watch-next.playlist.playlist.
+    direct = _path(data, "contents", "twoColumnWatchNextResults", "playlist", "playlist")
+    if (isinstance(direct, dict)
+            and str(direct.get("playlistId") or "") == playlist_id):
+        panel = direct
+    else:
+        panel = find(data)
     if not panel:
         return {}
     entries, seen = [], set()

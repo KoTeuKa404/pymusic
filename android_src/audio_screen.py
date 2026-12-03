@@ -5628,7 +5628,10 @@ class AudioPlayerScreen(Screen):
             if published and published != self._published_date:
                 self._published_date = published
                 updated_meta = True
-            # The dedicated watch-next worker owns recommendation cards and pages.
+            # Keep the existing feed intact. Rendering is permitted only
+            # after native audio has started, including a stream recovery.
+            if getattr(self, "_audio_ready_for_extras_gen", -1) == gen:
+                Clock.schedule_once(lambda dt: self._render_similar_ui(), 0)
 
             if not self._thumb:
                 self._thumb = info.get("thumb") or ""

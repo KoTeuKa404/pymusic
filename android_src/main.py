@@ -694,6 +694,8 @@ class YoutubeSearchScreen(MDScreen):
             with YoutubeDL(opts) as ydl:
                 if playlist_id.startswith("RD"):
                     info = _extract_mix_info(playlist_id, start_video_id) or {}
+                    if not info.get("entries") and not start_video_id:
+                        info = ydl.extract_info(playlist_url, download=False) or {}
                 else:
                     info = ydl.extract_info(playlist_url, download=False) or {}
                 entries = info.get('entries') or []

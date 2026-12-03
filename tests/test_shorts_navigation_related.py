@@ -101,6 +101,7 @@ class ShortsAndNavigationTests(unittest.TestCase):
         scope = {"Any": object, "re": re,
                  "_text": lambda node: (node or {}).get("simpleText", "") if isinstance(node, dict) else str(node or ""),
                  "_channel": lambda node: "Artist", "_duration": lambda node: "3:30"}
+        isolate("related_videos.py", "_path", scope)
         parse = isolate("related_videos.py", "_mix_panel_entries", scope)
         def row(vid):
             return {"playlistPanelVideoRenderer": {"videoId": vid, "title": {"simpleText": vid}}}
@@ -111,6 +112,9 @@ class ShortsAndNavigationTests(unittest.TestCase):
         self.assertEqual([e["id"] for e in parse(data, "RDabc123def45")["entries"]],
                          ["abc123def45", "aaa123def45"])
         self.assertEqual(parse(data, "RDmissing"), {})
+        desktop = {"contents": {"twoColumnWatchNextResults": {"playlist": {"playlist":
+            {"playlistId": "RDabc123def45", "contents": [row("abc123def45"), row("aaa123def45")]}}}}}
+        self.assertEqual(len(parse(desktop, "RDabc123def45")["entries"]), 2)
 
     def test_watch_next_continuation_uses_feed_token_not_comment_token(self):
         scope = {"Any": object}
