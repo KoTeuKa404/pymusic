@@ -97,6 +97,21 @@ class ShortsAndNavigationTests(unittest.TestCase):
             self.assertEqual(kwargs["start_video_id"], "abc123def45")
             self.assertEqual(kwargs["fallback_url"], canonical)
 
+    def test_mix_queue_reads_only_matching_playlist_panel(self):
+        scope = {"Any": object, "re": re,
+                 "_text": lambda node: (node or {}).get("simpleText", "") if isinstance(node, dict) else str(node or ""),
+                 "_channel": lambda node: "Artist", "_duration": lambda node: "3:30"}
+        parse = isolate("related_videos.py", "_mix_panel_entries", scope)
+        def row(vid):
+            return {"playlistPanelVideoRenderer": {"videoId": vid, "title": {"simpleText": vid}}}
+        def panel(list_id, rows):
+            return {"playlistPanelRenderer": {"playlistId": list_id, "contents": rows}}
+        data = {"wrong": panel("RDother", [row("zzz123def45")]),
+                "real": panel("RDabc123def45", [row("abc123def45"), row("aaa123def45"), row("abc123def45")])}
+        self.assertEqual([e["id"] for e in parse(data, "RDabc123def45")["entries"]],
+                         ["abc123def45", "aaa123def45"])
+        self.assertEqual(parse(data, "RDmissing"), {})
+
     def test_watch_next_continuation_uses_feed_token_not_comment_token(self):
         scope = {"Any": object}
         token = isolate("related_videos.py", "_continuation_token", scope)

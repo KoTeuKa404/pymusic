@@ -451,7 +451,28 @@ def _related_roots(data: Any) -> list[Any]:
     for parts in direct_paths:
         value = _path(data, *parts)
         if value is not None:
-            roots.append(value)
+            if parts[1] == "singleColumnWatchNextResults" and isinstance(value, list):
+                for node in value:
+                    if not isinstance(node, dict):
+                        continue
+                    section = node.get("itemSectionRenderer") or {}
+                    label = (str(section.get("targetId") or "") + " " +
+                             str(section.get("sectionIdentifier") or "")).lower()
+                    contents = section.get("contents") or []
+                    if "comment" in label or "playlist" in label:
+                        continue
+                    if ("related" in label or "watch-next" in label or any(
+                            isinstance(item, dict) and any(k in item for k in (
+                                "videoWithContextRenderer", "compactVideoRenderer", "lockupViewModel"
+                            )) for item in contents)):
+                        roots.append(contents)
+                    elif any(k in node for k in (
+                        "videoWithContextRenderer", "compactVideoRenderer", "lockupViewModel",
+                        "continuationItemRenderer",
+                    )):
+                        roots.append(node)
+            else:
+                roots.append(value)
 
     if roots:
         return roots
@@ -552,16 +573,13 @@ def _headers_for(profile: dict[str, Any]) -> dict[str, str]:
 def _watch_bootstrap(
     client: httpx.Client,
     video_id: str,
+    playlist_id: str = "",
 ) -> tuple[dict[str, Any], dict[str, Any] | None, str]:
     """Return (ytcfg, ytInitialData, raw_text) from the same watch page."""
-    url = "https://www.youtube.com/watch?" + urllib.parse.urlencode(
-        {
-            "v": video_id,
-            "hl": "uk",
-            "gl": "UA",
-            "persist_hl": "1",
-        }
-    )
+    query = {"v": video_id, "hl": "uk", "gl": "UA", "persist_hl": "1"}
+    if playlist_id:
+        query["list"] = playlist_id
+    url = "https://www.youtube.com/watch?" + urllib.parse.urlencode(query)
     response = client.get(url)
     response.raise_for_status()
     text = response.text
@@ -819,6 +837,80 @@ def _fetch_next_for_profile(
                 return _make_page(items, _related_roots(initial), endpoint, api_headers, context)
 
     return [], None
+
+
+def _mix_panel_entries(data: Any, playlist_id: str) -> dict[str, Any]:
+    """Read the actual watch-page queue, never its recommendations or search."""
+    panel = None
+    def find(node):
+        if isinstance(node, dict):
+            candidate = node.get("playlistPanelRenderer")
+            if isinstance(candidate, dict):
+                if str(candidate.get("playlistId") or "") == playlist_id:
+                    return candidate
+            for value in node.values():
+                result = find(value)
+                if result is not None:
+                    return result
+        elif isinstance(node, list):
+            for value in node:
+                result = find(value)
+                if result is not None:
+                    return result
+        return None
+    panel = find(data)
+    if not panel:
+        return {}
+    entries, seen = [], set()
+    for node in panel.get("contents") or []:
+        if not isinstance(node, dict):
+            continue
+        row = node.get("playlistPanelVideoRenderer") or {}
+        vid = str(row.get("videoId") or "")
+        if not re.fullmatch(r"[A-Za-z0-9_-]{11}", vid) or vid in seen:
+            continue
+        seen.add(vid)
+        entries.append({
+            "id": vid, "url": f"https://www.youtube.com/watch?v={vid}",
+            "title": _text(row.get("title")),
+            "channel": _channel(row), "duration_string": _duration(row),
+            "thumbnail": f"https://i.ytimg.com/vi/{vid}/mqdefault.jpg",
+        })
+        if len(entries) >= 100:
+            break
+    return {"title": _text(panel.get("title")) or "Мікс", "entries": entries}
+
+
+def fetch_mix_playlist(seed: str, playlist_id: str) -> dict[str, Any]:
+    if not re.fullmatch(r"[A-Za-z0-9_-]{11}", seed or "") or not re.fullmatch(
+            r"RD[A-Za-z0-9_-]{1,160}", playlist_id or ""):
+        return {}
+    for profile in _client_profiles():
+        headers = _headers_for(profile)
+        try:
+            with httpx.Client(headers=headers, timeout=httpx.Timeout(9.0, connect=7.0),
+                              follow_redirects=True) as client:
+                config, initial, _raw = _watch_bootstrap(client, seed, playlist_id)
+                result = _mix_panel_entries(initial, playlist_id)
+                if len(result.get("entries") or []) >= 2:
+                    return result
+                context, visitor, api_key = _merge_page_config(profile, config)
+                headers["X-YouTube-Client-Version"] = str(context["client"].get("clientVersion") or "")
+                if visitor:
+                    headers["X-Goog-Visitor-Id"] = visitor
+                endpoint = "https://www.youtube.com/youtubei/v1/next?prettyPrint=false"
+                if api_key:
+                    endpoint += "&" + urllib.parse.urlencode({"key": api_key})
+                response = client.post(endpoint, headers=headers, json={
+                    "context": context, "videoId": seed, "playlistId": playlist_id,
+                })
+                response.raise_for_status()
+                result = _mix_panel_entries(response.json(), playlist_id)
+                if len(result.get("entries") or []) >= 2:
+                    return result
+        except Exception as exc:
+            print("[MIX] watch-next panel unavailable:", type(exc).__name__)
+    return {}
 
 
 def fetch_related_page(video_url: str, continuation=None, limit: int = 64):

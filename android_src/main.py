@@ -394,7 +394,7 @@ class YoutubeSearchScreen(MDScreen):
         if mix is not None:
             canonical, video_id = mix
             list_id = (parse_qs(parsed.query).get("list") or [""])[0]
-            if not list_id.upper().startswith("RD"):
+            if not re.fullmatch(r"RD[A-Za-z0-9_-]{1,160}", list_id):
                 list_id = "RD" + video_id
             mix_url = f"{canonical}&list={list_id}"
             Clock.schedule_once(
@@ -639,6 +639,15 @@ class YoutubeSearchScreen(MDScreen):
                     seed = playlist_id[2:]
                 if not re.fullmatch(r"[A-Za-z0-9_-]{11}", seed):
                     return None
+                if not re.fullmatch(r"RD[A-Za-z0-9_-]{1,160}", playlist_id):
+                    return None
+                try:
+                    from related_videos import fetch_mix_playlist
+                    mix_info = fetch_mix_playlist(seed, playlist_id)
+                    if len((mix_info or {}).get("entries") or []) >= 2:
+                        return mix_info
+                except Exception as exc:
+                    print("[PLAYLIST] mix panel failed:", type(exc).__name__)
                 mix_watch_url = f"https://www.youtube.com/watch?v={seed}&list={playlist_id}"
 
                 candidates = [
@@ -648,22 +657,9 @@ class YoutubeSearchScreen(MDScreen):
                         "skip_download": True,
                         "ignoreerrors": True,
                         "extract_flat": "in_playlist",
-                        "playlistend": 250,
-                    },
-                    {
-                        "quiet": True,
-                        "logger": YDLLogger(),
-                        "skip_download": True,
-                        "ignoreerrors": True,
-                        "extract_flat": False,
-                        "playlistend": 250,
-                    },
-                    {
-                        "quiet": True,
-                        "logger": YDLLogger(),
-                        "skip_download": True,
-                        "ignoreerrors": True,
-                        "playlist_items": "1-250",
+                        "noplaylist": False,
+                        "playlistend": 50,
+                        "socket_timeout": 12,
                     },
                 ]
                 best = None
@@ -685,18 +681,22 @@ class YoutubeSearchScreen(MDScreen):
                         continue
                 return best
 
+            playlist_id = _playlist_id_from_url(playlist_url)
             opts = {
                 'quiet': True,
                 'logger': YDLLogger(),
                 'extract_flat': 'in_playlist',
                 'skip_download': True,
                 'ignoreerrors': True,
-                'playlistend': 250,
+                'noplaylist': False,
+                'playlistend': 50 if playlist_id.startswith("RD") else 250,
             }
             with YoutubeDL(opts) as ydl:
-                info = ydl.extract_info(playlist_url, download=False) or {}
+                if playlist_id.startswith("RD"):
+                    info = _extract_mix_info(playlist_id, start_video_id) or {}
+                else:
+                    info = ydl.extract_info(playlist_url, download=False) or {}
                 entries = info.get('entries') or []
-                playlist_id = _playlist_id_from_url(playlist_url)
                 if len(entries) < 2 and not playlist_id.startswith("RD"):
                     try:
                         # Fallback for ordinary unstable playlist endpoints.
@@ -714,7 +714,7 @@ class YoutubeSearchScreen(MDScreen):
                             entries = info.get("entries") or []
                     except Exception:
                         pass
-                if len(entries) < 2 and playlist_id.startswith("RD"):
+                if len(entries) < 2 and playlist_id.startswith("RD") and not start_video_id:
                     try:
                         seed_guess = start_video_id
                         if not seed_guess and entries:
@@ -991,7 +991,7 @@ class YoutubeWebScreen(MDScreen):
             if mix is not None:
                 canonical, video_id = mix
                 list_id = (parse_qs(parsed.query).get("list") or [""])[0]
-                if not list_id.upper().startswith("RD"):
+                if not re.fullmatch(r"RD[A-Za-z0-9_-]{1,160}", list_id):
                     list_id = "RD" + video_id
                 self.manager.get_screen("search").open_playlist(
                     f"{canonical}&list={list_id}", "Мікс",

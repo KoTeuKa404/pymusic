@@ -3552,6 +3552,7 @@ class AudioPlayerScreen(Screen):
                  str(item.get("published_text") or ""))
                 for item in related
             ),
+            getattr(self, "_related_page_status", "") if not related else "",
         )
         if (getattr(self, "_current_v4_render_signature", None) == signature
                 and bool(listing.children)):
