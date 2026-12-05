@@ -4537,6 +4537,10 @@ class AudioPlayerScreen(Screen):
             if not self._is_current_gen(gen):
                 return True
             if not self._playback_desired or self._user_paused:
+                # An unsuccessful prepare cannot be resumed. Discard only
+                # this failed decoder so a later Play can resolve the track.
+                ma._mp_reset_release()
+                ma.release_wake_lock()
                 return True
 
             now = time.time()
@@ -7063,10 +7067,9 @@ class AudioPlayerScreen(Screen):
         try:
             if ma.android_player is not None and ma._is_prepared():
                 ma._mp_start()
-            elif ma.android_player is not None and not ma._is_prepared():
-                # A failed/abandoned prepare may have been paused by the user.
-                # The normal native callback will start a still-pending source;
-                # the bounded watchdog retries a stalled one.
+            elif ma.android_player is not None:
+                # A pending prepare is still owned by its native callback.
+                # Do not start a duplicate extraction on Play.
                 pass
             elif self._last_video_url:
                 # The player was actually released (not merely paused).

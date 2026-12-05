@@ -60,6 +60,8 @@ class PauseResumeRegressions(unittest.TestCase):
         media = SimpleNamespace(
             android_player=object(),
             _mp_start=lambda: actions.append("audio_start"),
+            _is_prepared=lambda: True,
+            acquire_wake_lock=lambda: actions.append("wake"),
         )
         video = SimpleNamespace(
             player=object(),
@@ -94,7 +96,7 @@ class PauseResumeRegressions(unittest.TestCase):
         )
         resume(owner)
         self.assertEqual(actions, [
-            ("mark", False), "audio_start", "video_resume", ("ui", True)
+            ("mark", False), "wake", "audio_start", "video_resume", ("ui", True)
         ])
         self.assertTrue(owner._playback_desired)
         self.assertFalse(owner._user_paused)
@@ -105,6 +107,8 @@ class PauseResumeRegressions(unittest.TestCase):
         media = SimpleNamespace(
             android_player=object(),
             _mp_start=lambda: actions.append("audio"),
+            _is_prepared=lambda: True,
+            acquire_wake_lock=lambda: actions.append("wake"),
         )
         resume = extract_method("_resume_playback", {"ma": media, "time": time})
         owner = SimpleNamespace(
@@ -119,7 +123,25 @@ class PauseResumeRegressions(unittest.TestCase):
             ),
         )
         resume(owner)
-        self.assertEqual(actions, ["audio", ("ui", True)])
+        self.assertEqual(actions, ["wake", "audio", ("ui", True)])
+
+    def test_resume_during_pending_prepare_does_not_extract_twice(self):
+        actions = []
+        media = SimpleNamespace(
+            android_player=object(),
+            _is_prepared=lambda: False,
+            acquire_wake_lock=lambda: actions.append("wake"),
+            _mp_start=lambda: self.fail("started unprepared decoder"),
+        )
+        resume = extract_method("_resume_playback", {"ma": media, "time": time})
+        owner = SimpleNamespace(
+            _mark_java_transport=lambda _: None, _resume_pos_ms=0,
+            _video_player=None, _video_enabled=False, _video_active=False,
+            _last_video_url="https://www.youtube.com/watch?v=abc123def45",
+            _ui_set_playing=lambda state: actions.append(("ui", state)),
+        )
+        resume(owner)
+        self.assertEqual(actions, ["wake", ("ui", True)])
 
     def test_pause_during_buffering_uses_logical_state(self):
         namespace = {"ma": SimpleNamespace(android_player=SimpleNamespace(
