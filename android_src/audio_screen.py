@@ -3734,10 +3734,9 @@ class AudioPlayerScreen(Screen):
 
             pending = bool(getattr(self, "_current_auto_next_pending_v4", False))
             if pending and self._related_items:
-                if bool(getattr(self, "_app_in_background", False)):
-                    self._current_play_related_item( self._related_items[0])
-                else:
-                    Clock.schedule_once(lambda _dt: self._current_play_related_item( self._related_items[0]), 0)
+                # Audio transport must not be queued behind Kivy resume.
+                if self._is_current_gen(gen) and self._playback_desired and not self._user_paused:
+                    self._current_play_related_item(self._related_items[0])
                 return
             if pending and not self._related_items:
                 self._current_auto_next_pending_v4 = False
@@ -4404,8 +4403,9 @@ class AudioPlayerScreen(Screen):
             pass
         self._stop_buffer_watchdog()
         try:
+            # Decoder replacement is not a Stop command. In particular,
+            # never allow screen-off suspension during extract/prepare.
             ma._mp_reset_release()
-            ma.release_wake_lock()
         except Exception:
             pass
 
@@ -4456,13 +4456,14 @@ class AudioPlayerScreen(Screen):
                 attempts.add(source)
 
         self._pre_start_cleanup()
+        ma.acquire_wake_lock()
 
         try:
             token = self._media_session.getSessionToken() if self._media_session else None
             ma.create_or_update_media_notification(
                 title=self._title or "Playing audio",
                 subtitle=self._channel or "YouTube",
-                is_playing=True,
+                is_playing=False,
                 session_token=token,
                 large_icon_path=self._channel_thumb_local,
                 artwork_path=self._art_path,
@@ -4527,12 +4528,19 @@ class AudioPlayerScreen(Screen):
                 return
             self._playback_desired = False
             self._user_paused = True
+            ma.release_wake_lock()
             Clock.schedule_once(lambda dt: self._ui_set_playing(False), 0)
 
         def _on_error(what, extra):
             print(f"[AUDIO] MediaPlayer error: what={what}, extra={extra}")
 
             if not self._is_current_gen(gen):
+                return True
+            if not self._playback_desired or self._user_paused:
+                # An unsuccessful prepare cannot be resumed. Discard only
+                # this failed decoder so a later Play can resolve the track.
+                ma._mp_reset_release()
+                ma.release_wake_lock()
                 return True
 
             now = time.time()
@@ -4572,7 +4580,7 @@ class AudioPlayerScreen(Screen):
             # request for exactly the same AAC 140 stream. Use an already
             # extracted, different signed audio URL first (no network I/O).
             if (
-                (what == -38 or extra == -38)
+                (what in (-38, -110) or extra in (-38, -110))
                 and self._stream_error_hits <= 2
                 and self._last_video_url
             ):
@@ -4613,32 +4621,36 @@ class AudioPlayerScreen(Screen):
                 # A failed muxed format 18 should immediately try the
                 # alternative audio-only client instead of retrying the same
                 # broken Googlevideo/CDN URL for this specific track.
-                if (self._stream_error_hits >= 2
+                if (self._stream_error_hits >= 2 or what == -110 or extra == -110
                         or str(getattr(self, "_stream_format_id", "")) == "18"):
                     if not self._prefer_compat_audio:
                         self._prefer_compat_audio = True
                         print("[AUDIO] switch to alternate audio-only AAC/M4A source")
-                if self._stream_error_hits >= 6:
+                if self._stream_error_hits >= (3 if what == -110 else 6):
                     print("[AUDIO] too many stream errors, skip/stop track")
                     if self._auto_skip:
                         self._queue_auto_next()
                     else:
                         self._playback_desired = False
                         self._user_paused = True
+                        ma.release_wake_lock()
                         Clock.schedule_once(lambda dt: self._ui_set_playing(False), 0.1)
                     return True
                 print("[AUDIO] Network stream failed, re-extracting fresh URL...")
                 if self._last_video_url:
                     # Do not reuse cached 503/invalid-state CDN URLs. Refresh
                     # stream extraction, which now tries audio-only AAC clients.
-                    force_fresh = (what in (1, -38, -1004)
-                                   or extra in (-1004, -2147483648))
+                    force_fresh = (what in (1, -38, -1004, -110)
+                                   or extra in (-1004, -110, -2147483648))
+                    if current_source.startswith("file://") and what == -110:
+                        # A prepare timeout alone does not prove corrupt data.
+                        force_fresh = False
                     self._recover_stream("media_error", self._resume_pos_ms, force_fresh=force_fresh)
                 return True
 
-            # якщо інша помилка - мʼякий рестарт з того ж потоку
-            print("[AUDIO] Unknown error, soft restart...")
-            Clock.schedule_once(lambda dt: self._start_from_known_stream(gen), 0.2)
+            # Recovery must not wait for Kivy's suspended event loop.
+            print("[AUDIO] Unknown error, recovering audio source")
+            self._recover_stream("native_error", self._resume_pos_ms, force_fresh=True)
             return True
 
         if hasattr(ma, "_mp_create_set_source_and_prepare_async"):
@@ -4646,7 +4658,9 @@ class AudioPlayerScreen(Screen):
                 self._stream_url, jheaders,
                 _on_prepared, _on_complete,
                 lambda w, e: _on_error(w, e),
-                lambda w, e: self._on_native_audio_info(w, e, gen)
+                lambda w, e: self._on_native_audio_info(w, e, gen),
+                request_current=lambda: self._is_current_gen(gen),
+                prepare_timeout=40.0 if ma.is_metered_connection() else 22.0,
             )
         else:
             ma._mp_create(self._stream_url, _on_prepared, _on_complete, lambda w, e: _on_error(w, e))
@@ -5387,7 +5401,7 @@ class AudioPlayerScreen(Screen):
                     if self._is_current_gen(expected) else None
                 ), 0.8,
             )
-            if not ma.is_metered_connection():
+            if not ma.is_metered_connection() and not self._app_in_background:
                 Clock.schedule_once(
                     lambda _dt, expected=gen: (
                         self._ensure_related_current_v4(force=False)
@@ -5485,6 +5499,28 @@ class AudioPlayerScreen(Screen):
             target=worker, daemon=True, name="pymusic-video-after-audio"
         ).start()
 
+    def _maybe_prefetch_next_audio(self, pos, dur, gen):
+        try:
+            if not self._is_current_gen(gen) or not self._auto_skip or self.repeat:
+                return
+            if (ma.is_metered_connection() or not self._playback_desired
+                    or self._user_paused or not ma.is_network_available()):
+                return
+            remaining = int(dur or 0) - int(pos or 0)
+            if self._app_in_background and not getattr(self, "_related_items", None):
+                # Related extraction itself is asynchronous and deduplicated.
+                if int(pos or 0) > 1000 and self._current_related_url_v4 != _current_video_url_of(self):
+                    self._ensure_related_current_v4(force=False)
+            if (int(pos or 0) > 1000 and 5000 < remaining <= 25000
+                    and self._next_prefetch_requested_gen != gen):
+                playlist = self.playlist
+                if not (playlist and len(playlist) > 1) and not self._related_items:
+                    return
+                self._next_prefetch_requested_gen = gen
+                self._prefetch_next_track_audio()
+        except Exception:
+            pass
+
     def _prefetch_next_track_audio(self):
         # Prefetch only shortly before a real track transition, on Wi-Fi.
         # Metered connections must never use data for a track not requested.
@@ -5493,12 +5529,14 @@ class AudioPlayerScreen(Screen):
         try:
             playlist = getattr(self, "playlist", None)
             tracks = getattr(playlist, "tracks", None) if playlist else None
-            if not tracks or len(tracks) < 2:
+            if tracks and len(tracks) >= 2:
+                current_index = int(getattr(playlist, "index", 0) or 0)
+                next_item = tracks[(current_index + 1) % len(tracks)] or {}
+            elif (getattr(self, "_current_related_url_v4", "") == _current_video_url_of(self)
+                    and getattr(self, "_related_items", None)):
+                next_item = self._related_items[0]
+            else:
                 return None
-
-            current_index = int(getattr(playlist, "index", 0) or 0)
-            next_index = (current_index + 1) % len(tracks)
-            next_item = tracks[next_index] or {}
             next_url = str(next_item.get("url") or "")
             current_url = str(getattr(self, "_last_video_url", "") or "")
             expected_gen = int(getattr(self, "_load_gen", 0) or 0)
@@ -5589,6 +5627,7 @@ class AudioPlayerScreen(Screen):
         use_compat = self._prefer_compat_audio if prefer_compat is None else bool(prefer_compat)
 
         self._pre_start_cleanup()
+        ma.acquire_wake_lock()
 
         try:
             token = self._media_session.getSessionToken() if self._media_session else None
@@ -5732,7 +5771,7 @@ class AudioPlayerScreen(Screen):
             Clock.schedule_once(lambda dt: self._ui_set_playing(False), 0)
             return
 
-        if self._is_current_gen(gen):
+        if self._is_current_gen(gen) and self._playback_desired and not self._user_paused:
             self._start_from_known_stream(gen)
 
     def _put_cache(self, url, audio_url, headers, expire_ts):
@@ -6358,6 +6397,10 @@ class AudioPlayerScreen(Screen):
                             favorite_enabled=bool(self._favorite),
                             advancing=advancing, expected_player=player,
                         )
+                        if advancing and self._playback_desired and not self._user_paused:
+                            # The foreground tick is suspended while the screen
+                            # is off. Preload the next URL from this worker.
+                            self._maybe_prefetch_next_audio(pos, dur, gen)
                     else:
                         previous_pos = None
                 except Exception:
@@ -6506,22 +6549,7 @@ class AudioPlayerScreen(Screen):
         except Exception:
             pass
 
-        try:
-            gen = int(self._load_gen)
-            remaining = int(dur or 0) - int(pos or 0)
-            if (
-                self._auto_skip
-                and not ma.is_metered_connection()
-                and self._playback_desired
-                and not self._user_paused
-                and int(pos or 0) > 1000
-                and 5000 < remaining <= 25000
-                and self._next_prefetch_requested_gen != gen
-            ):
-                self._next_prefetch_requested_gen = gen
-                self._prefetch_next_track_audio()
-        except Exception:
-            pass
+        self._maybe_prefetch_next_audio(pos, dur, self._load_gen)
 
         try:
             if not self._app_in_background:
@@ -6927,6 +6955,7 @@ class AudioPlayerScreen(Screen):
 
                 self._playback_desired = False
                 self._user_paused = True
+                ma.release_wake_lock()
                 Clock.schedule_once(lambda _dt: self._ui_set_playing(False), 0)
             except Exception as exc:
                 print("[BG-NEXT] advance failed:", exc)
@@ -7030,13 +7059,18 @@ class AudioPlayerScreen(Screen):
         self._playback_desired = True
         self._resume_requested_t0 = time.monotonic()
         self._resume_probe_pos_ms = int(getattr(self, "_resume_pos_ms", 0) or 0)
+        ma.acquire_wake_lock()
 
         # Resume the existing prepared audio decoder and its buffered bytes.
         # Do not seek, rebuild the video stream, or run yt-dlp on a normal
         # Play press. Background/surface recovery is handled separately.
         try:
-            if ma.android_player is not None:
+            if ma.android_player is not None and ma._is_prepared():
                 ma._mp_start()
+            elif ma.android_player is not None:
+                # A pending prepare is still owned by its native callback.
+                # Do not start a duplicate extraction on Play.
+                pass
             elif self._last_video_url:
                 # The player was actually released (not merely paused).
                 # This is the only case where fresh extraction is required.
@@ -7098,6 +7132,7 @@ class AudioPlayerScreen(Screen):
     def stop_audio(self, *a):
         self._mark_java_transport(True)
         self._playback_desired = False
+        self._load_gen += 1
         try:
             if self._update_ev:
                 Clock.unschedule(self._tick)

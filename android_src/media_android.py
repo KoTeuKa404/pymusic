@@ -1141,12 +1141,15 @@ def _mp_detach_listeners(player):
 
 
 @run_on_ui_thread
-def _mp_create_set_source_and_prepare_async(audio_url, headers, on_prepared, on_completed, on_error, on_info):
+def _mp_create_set_source_and_prepare_async(audio_url, headers, on_prepared, on_completed, on_error, on_info,
+                                            request_current=None, prepare_timeout=0.0):
     global android_player, _mp_prepared, is_playing, _mp_volume
     global _mp_listeners, _mp_generation
     # fast_track_switch_v9 can invalidate the current player from another
     # Python thread. Hold the same lock until this new player is registered.
     with _mp_state_lock:
+        if request_current is not None and not request_current():
+            return
         old_player = android_player
         old_listeners = _mp_listeners
         android_player = None
@@ -1180,14 +1183,24 @@ def _mp_create_set_source_and_prepare_async(audio_url, headers, on_prepared, on_
             except Exception:
                 pass
 
+            # Claim prepare/error exactly once. A late native callback from
+            # a timed-out source cannot start a replacement track.
+            prepare_lock = threading.Lock()
+            prepare_state = {"status": "pending"}
+            prepare_done = threading.Event()
+
             def is_current():
-                return android_player is player and _mp_generation == generation
+                return (android_player is player and _mp_generation == generation
+                        and (request_current is None or request_current()))
 
             def prepared_callback(_stable_player):
                 global _mp_prepared
-                if not is_current():
-                    return
-                _mp_prepared = True
+                with prepare_lock:
+                    if not is_current() or prepare_state["status"] != "pending":
+                        return
+                    prepare_state["status"] = "ready"
+                    _mp_prepared = True
+                    prepare_done.set()
                 log(
                     f"[LATENCY] native MediaPlayer prepared in "
                     f"{time.monotonic() - native_started:.2f}s"
@@ -1196,22 +1209,34 @@ def _mp_create_set_source_and_prepare_async(audio_url, headers, on_prepared, on_
                     on_prepared(player)
 
             def completed_callback():
-                if is_current() and on_completed:
+                if is_current() and prepare_state["status"] == "ready" and on_completed:
                     on_completed()
 
-            def error_callback(what, extra):
-                if is_current():
-                    log(
-                        f"[LATENCY] native error after "
-                        f"{time.monotonic() - native_started:.2f}s "
-                        f"what={what} extra={extra}"
-                    )
-                    if on_error:
-                        on_error(what, extra)
+            def error_callback(what, extra, *, timeout=False):
+                global _mp_prepared
+                with prepare_lock:
+                    if not is_current() or prepare_state["status"] == "failed":
+                        return
+                    if timeout and prepare_state["status"] != "pending":
+                        return
+                    prepare_state["status"] = "failed"
+                    _mp_prepared = False
+                    prepare_done.set()
+                log(
+                    f"[LATENCY] native error after "
+                    f"{time.monotonic() - native_started:.2f}s "
+                    f"what={what} extra={extra}"
+                )
+                if on_error and is_current():
+                    on_error(what, extra)
 
             def info_callback(what, extra):
-                if is_current() and on_info:
+                if is_current() and prepare_state["status"] != "failed" and on_info:
                     on_info(what, extra)
+
+            def prepare_watchdog():
+                if not prepare_done.wait(float(prepare_timeout)):
+                    error_callback(-110, -110, timeout=True)
 
             prepared = OnPreparedListener(prepared_callback, player)
             completed = OnCompletionListener(completed_callback)
@@ -1231,6 +1256,9 @@ def _mp_create_set_source_and_prepare_async(audio_url, headers, on_prepared, on_
             else:
                 player.setDataSource(ctx, Uri.parse(audio_url))
             player.prepareAsync()
+            if prepare_timeout > 0:
+                threading.Thread(target=prepare_watchdog, name="pymusic-native-prepare-timeout",
+                                 daemon=True).start()
             log(
                 f"[media_android] MediaPlayer preparing async "
                 f"source_setup={time.monotonic() - native_started:.2f}s"
@@ -1248,6 +1276,11 @@ def _mp_create_set_source_and_prepare_async(audio_url, headers, on_prepared, on_
                 android_player = None
                 _mp_listeners = None
                 _mp_prepared = False
+            if on_error and (request_current is None or request_current()):
+                # setDataSource/prepareAsync can fail synchronously, without
+                # the native OnErrorListener ever being called.
+                threading.Thread(target=lambda: on_error(-1004, 0),
+                                 name="pymusic-source-setup-failed", daemon=True).start()
 
 
 @run_on_ui_thread
