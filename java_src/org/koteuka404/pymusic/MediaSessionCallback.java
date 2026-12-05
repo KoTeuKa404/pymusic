@@ -28,7 +28,11 @@ public class MediaSessionCallback extends MediaSession.Callback {
     }
 
     private void dispatchSeekTo(long posMs) {
-        if (activity == null) return;
+        if (activity == null || posMs < 0) return;
+        if (activity instanceof MediaKeyActivity) {
+            ((MediaKeyActivity) activity).dispatchMediaSeek(posMs);
+            return;
+        }
         Intent i = new Intent(activity, activity.getClass());
         i.setAction("org.koteuka404.pymusic.SEEK");
         i.putExtra("seek_to_ms", posMs);

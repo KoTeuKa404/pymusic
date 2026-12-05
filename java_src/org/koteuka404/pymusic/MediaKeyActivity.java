@@ -219,6 +219,15 @@ public class MediaKeyActivity extends PythonActivity {
         }
     }
 
+    public void dispatchMediaSeek(long posMs) {
+        if (posMs < 0) return;
+        Intent i = new Intent();
+        i.setAction("org.koteuka404.pymusic.SEEK");
+        i.putExtra("seek_to_ms", posMs);
+        // Deliver the command without bringing the Activity to the foreground.
+        onNewIntent(i);
+    }
+
     private void dispatchAction(String action) {
         dispatchMediaAction(action);
     }

@@ -143,6 +143,23 @@ class NativeLayerAndNotificationTests(unittest.TestCase):
         self.assertFalse(ns["_webview_shown"])
         self.assertIn("stop", events)
 
+    def test_cover_timeline_does_not_depend_on_video_surface(self):
+        bar = SimpleNamespace(height=0, opacity=0, disabled=True)
+        owner = SimpleNamespace(ids={"progress_bar": bar}, _last_video_url="track",
+                                _video_active=False)
+        sync = isolate("audio_screen.py", "_sync_cover_timeline", {"dp": lambda n: n})
+        sync(owner)
+        self.assertEqual((bar.height, bar.opacity, bar.disabled), (36, 1, False))
+        owner._video_active = True
+        sync(owner)
+        self.assertEqual((bar.height, bar.opacity, bar.disabled), (0, 0, True))
+        owner._video_active = False
+        sync(owner)
+        self.assertFalse(bar.disabled)
+        owner._last_video_url = None
+        sync(owner)
+        self.assertTrue(bar.disabled)
+
     def test_paused_media_state_is_not_republished_every_half_second(self):
         class FakePlaybackState:
             ACTION_PLAY = 1
@@ -184,6 +201,22 @@ class NativeLayerAndNotificationTests(unittest.TestCase):
             "vlog": lambda *_: None,
         }
         update = isolate("media_android.py", "update_media_session_state", ns)
+        # Verify normal interpolation, a backward seek, and stationary
+        # buffering with a controllable monotonic clock.
+        tick = SimpleNamespace(value=10.0)
+        ns["time"] = SimpleNamespace(monotonic=lambda: tick.value)
+        update(True, 10000, 180000, True)
+        tick.value += 1.0
+        update(True, 11000, 180000, True)
+        self.assertEqual(len(updates), 1)
+        update(True, 9000, 180000, True)
+        self.assertEqual(len(updates), 2)
+        update(True, 9000, 180000, True, advancing=False)
+        self.assertIn(("state", 3, 9000, 0.0), updates[-1])
+        update(True, 5000, 180000, True, force=True)
+        self.assertIn(("state", 3, 5000, 1.0), updates[-1])
+        updates.clear()
+        ns["_LAST_MEDIA_STATE_DETAILS"] = None
         update(False, 93900, 180000, True)
         for _ in range(50):
             update(False, 93900, 180000, True)
