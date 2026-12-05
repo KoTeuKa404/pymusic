@@ -401,7 +401,7 @@
                             orientation: 'horizontal'
                             size_hint: 0.97, None
                             height: 0
-                            pos_hint: {'center_x': 0.5, 'y': 0.80}
+                            pos_hint: {'center_x': 0.5, 'y': 0.025}
                             spacing: 0
                             padding: 0, 0
                             opacity: 0
@@ -428,7 +428,7 @@
                                 min: 0
                                 max: 1
                                 value: 0
-                                on_touch_up: if self.collide_point(*args[1].pos): root.seek(self.value)
+                                on_touch_up: if not self.disabled and (args[1].grab_current is self or self.collide_point(*args[1].pos)): root.seek(self.value)
         
                             Label:
                                 id: total_time_label

@@ -2069,11 +2069,25 @@ class AudioPlayerScreen(Screen):
             self.video_toggle_play()
         self._set_video_controls_visible(True)
 
+    def _sync_cover_timeline(self):
+        """Keep the audio timeline usable even when no native video exists."""
+        bar = self.ids.get("progress_bar")
+        if bar is None:
+            return
+        show = bool(self._last_video_url and not self._video_active)
+        bar.height = dp(36) if show else 0
+        bar.opacity = 1 if show else 0
+        bar.disabled = not show
+
     def _set_video_controls_visible(self, visible: bool, auto_hide: bool = True):
         self._video_controls_visible = bool(visible)
+        self._sync_cover_timeline()
         try:
             if self._video_player and hasattr(self._video_player, "set_native_controls_visible"):
-                self._video_player.set_native_controls_visible(bool(visible))
+                self._video_player.set_native_controls_visible(bool(
+                    visible and self._video_active and self._is_screen_active()
+                    and not self._app_in_background
+                ))
         except Exception:
             pass
         try:
@@ -2176,14 +2190,15 @@ class AudioPlayerScreen(Screen):
                 else:
                     self._bg_stall_since = 0.0
 
-                ma.update_media_session_state(
-                    is_playing,
-                    position_ms=int(pos),
-                    duration_ms=int(dur),
-                    can_seek=True,
-                    repeat_enabled=bool(self.repeat),
-                    favorite_enabled=bool(self._favorite),
-                )
+                if not self._app_in_background:
+                    ma.update_media_session_state(
+                        is_playing,
+                        position_ms=int(pos),
+                        duration_ms=int(dur),
+                        can_seek=dur > 0,
+                        repeat_enabled=bool(self.repeat),
+                        favorite_enabled=bool(self._favorite),
+                    )
 
                 token = self._media_session.getSessionToken() if self._media_session else None
                 ma.create_or_update_media_notification(
@@ -2624,8 +2639,10 @@ class AudioPlayerScreen(Screen):
         if ui_allowed:
             self._render_similar_ui()
 
-        # 🔹 новий трек - не відновлюємось з позиції попереднього
+        # A new track must not inherit the previous timeline.
         self._resume_pos_ms = 0
+        self._last_good_dur_ms = 0
+        self._bad_dur_hits = 0
 
         # зупиняємо відео, якщо було
         try:
@@ -2695,11 +2712,16 @@ class AudioPlayerScreen(Screen):
             ma.set_media_metadata(
                 title=self._title,
                 artist=self._channel,
+                duration_ms=0,
                 art_path=self._art_path,
                 art_uri=self._thumb or "",
                 avatar_path=self._channel_thumb_local,
                 avatar_uri=self._channel_thumb or "",
             )
+            ma.update_media_session_state(False, position_ms=0, duration_ms=0,
+                                          can_seek=False, force=True,
+                                          repeat_enabled=bool(self.repeat),
+                                          favorite_enabled=bool(self._favorite))
             token = self._media_session.getSessionToken() if self._media_session else None
             ma.create_or_update_media_notification(
                 title=self._title or "Playing",
@@ -5419,6 +5441,7 @@ class AudioPlayerScreen(Screen):
                 pass
 
             self._start_completion_guard(gen, int(dur or 0))
+            self._start_media_timeline_worker(gen)
             Clock.schedule_once(lambda dt: self._ui_set_playing(True), 0)
             self._schedule_progress()
             self._schedule_expiry()
@@ -5913,10 +5936,21 @@ class AudioPlayerScreen(Screen):
             if ch_lbl:
                 ch_lbl.text = self._channel or ""
             self.ids.audio_thumbnail.source = self._thumb or ""
-            self.ids.current_time_label.text = "0:00"
-            self.ids.total_time_label.text = "0:00"
-            self.ids.progress_slider.value = 0
-            self.ids.progress_slider.max = 1
+            # Metadata refreshes and returning from background must not reset
+            # the visible position of a track that is already playing.
+            pos, dur = 0, 0
+            try:
+                if ma.android_player and ma._is_prepared():
+                    pos = max(0, int(ma.android_player.getCurrentPosition() or 0))
+                    dur = max(0, int(ma.android_player.getDuration() or 0))
+            except Exception:
+                pass
+            self.ids.current_time_label.text = self._fmt_ms(pos)
+            self.ids.total_time_label.text = self._fmt_ms(dur)
+            self.ids.progress_slider.max = max(1.0, dur / 1000.0)
+            if not self._is_scrubbing:
+                self.ids.progress_slider.value = min(pos / 1000.0, self.ids.progress_slider.max)
+            self._sync_cover_timeline()
             self.ids.repeat_btn.source = "ico/icorepeat_active.png" if self.repeat else "ico/icorepeat.png"
             inline_repeat = self.ids.get("repeat_inline_btn")
             if inline_repeat:
@@ -5999,6 +6033,9 @@ class AudioPlayerScreen(Screen):
             pass
         if not video_on:
             self._set_video_controls_visible(False, auto_hide=False)
+        else:
+            self._sync_cover_timeline()
+            self._set_video_controls_visible(True)
         try:
             thumb = self.ids.get("audio_thumbnail")
             if thumb:
@@ -6294,6 +6331,43 @@ class AudioPlayerScreen(Screen):
 
     # ==================== progress / expiry ====================
 
+    def _start_media_timeline_worker(self, gen: int):
+        """Publish the native audio clock even when Kivy Clock is suspended."""
+        player = getattr(ma, "android_player", None)
+        if player is None or not self._is_current_gen(gen):
+            return
+        previous = getattr(self, "_media_timeline_worker", None)
+        if previous and previous[0] == gen and previous[1] is player and previous[2].is_alive():
+            return
+
+        def job():
+            previous_pos = None
+            while self._is_current_gen(gen) and getattr(ma, "android_player", None) is player:
+                try:
+                    if ma._is_prepared() and self._app_in_background:
+                        pos = max(0, int(player.getCurrentPosition() or 0))
+                        dur = max(0, int(player.getDuration() or 0))
+                        playing = bool(player.isPlaying())
+                        advancing = playing and (previous_pos is None or pos != previous_pos)
+                        previous_pos = pos
+                        if not self._is_current_gen(gen) or ma.android_player is not player:
+                            return
+                        ma.update_media_session_state(
+                            playing, position_ms=pos, duration_ms=dur,
+                            can_seek=dur > 0, repeat_enabled=bool(self.repeat),
+                            favorite_enabled=bool(self._favorite),
+                            advancing=advancing, expected_player=player,
+                        )
+                    else:
+                        previous_pos = None
+                except Exception:
+                    pass
+                time.sleep(0.8 if self._app_in_background else 1.5)
+
+        worker = threading.Thread(target=job, name="pymusic-media-timeline", daemon=True)
+        self._media_timeline_worker = (gen, player, worker)
+        worker.start()
+
     def _schedule_progress(self):
         if self._update_ev:
             Clock.unschedule(self._tick)
@@ -6363,9 +6437,9 @@ class AudioPlayerScreen(Screen):
                     dur = self._last_good_dur_ms
             self.ids.current_time_label.text = self._fmt_ms(pos)
             self.ids.total_time_label.text = self._fmt_ms(dur or 0)
-            self.ids.progress_slider.max = int((dur or 1) / 1000)
+            self.ids.progress_slider.max = max(1.0, dur / 1000.0)
             if not self._is_scrubbing:
-                self.ids.progress_slider.value = int(pos / 1000)
+                self.ids.progress_slider.value = min(pos / 1000.0, self.ids.progress_slider.max)
             try:
                 if self._video_player:
                     self._video_player.set_native_progress(int(pos or 0), int(dur or 0))
@@ -6450,14 +6524,15 @@ class AudioPlayerScreen(Screen):
             pass
 
         try:
-            ma.update_media_session_state(
-                bool(ma.android_player and ma.android_player.isPlaying()),
-                position_ms=int(pos or 0),
-                duration_ms=int(dur or 0),
-                can_seek=True,
-                repeat_enabled=bool(self.repeat),
-                favorite_enabled=bool(self._favorite),
-            )
+            if not self._app_in_background:
+                ma.update_media_session_state(
+                    bool(ma.android_player and ma.android_player.isPlaying()),
+                    position_ms=int(pos or 0),
+                    duration_ms=int(dur or 0),
+                    can_seek=dur > 0,
+                    repeat_enabled=bool(self.repeat),
+                    favorite_enabled=bool(self._favorite),
+                )
         except Exception:
             pass
 
@@ -6670,17 +6745,36 @@ class AudioPlayerScreen(Screen):
         return True
 
     def seek(self, value):
+        """Seek both decoders from one bounded audio-clock position."""
         try:
-            ms = int(value * 1000)
+            player = getattr(ma, "android_player", None)
+            if player is None or not ma._is_prepared():
+                return
+            dur = max(0, int(player.getDuration() or 0))
+            if not dur:
+                return
+            ms = max(0, min(int(float(value) * 1000), dur))
             ma._mp_seek_to(ms)
             self._resume_pos_ms = ms
-            try:
-                if self._video_player and self._video_enabled:
-                    self._video_player.seek_to(ms)
-            except Exception:
-                pass
-        except Exception:
-            pass
+            if self._video_player and self._video_active:
+                self._video_player.seek_to(ms)
+            ma.update_media_session_state(
+                bool(player.isPlaying()), position_ms=ms, duration_ms=dur,
+                can_seek=True, repeat_enabled=bool(self.repeat),
+                favorite_enabled=bool(self._favorite), force=True,
+                expected_player=player,
+            )
+            gen = self._load_gen
+            def refresh(_dt):
+                if not self._is_current_gen(gen):
+                    return
+                self.ids.current_time_label.text = self._fmt_ms(ms)
+                self.ids.progress_slider.value = ms / 1000.0
+                if self._video_player:
+                    self._video_player.set_native_progress(ms, dur)
+            Clock.schedule_once(refresh, 0)
+        except Exception as exc:
+            print("[AUDIO] seek failed:", type(exc).__name__)
 
     def vid(self, *a):
         """Обробка кнопки MDIconButton id: vid"""

@@ -1966,7 +1966,7 @@ class _MediaSessionCallback(PythonJavaClass):
             if _ms_cb_owner:
                 cb = getattr(_ms_cb_owner, "seek", None)
                 if callable(cb):
-                    cb(int(posMs / 1000))
+                    cb(float(posMs) / 1000.0)
         except Exception as e:
             log(f"[MS-CB] onSeek err: {e}")
 
@@ -2022,37 +2022,59 @@ def set_media_session_callback(owner):
 def update_media_session_state(is_playing: bool, position_ms: int = 0,
                                duration_ms: int | None = None, can_seek: bool = True,
                                repeat_enabled: bool = False,
-                               favorite_enabled: bool = False):
+                               favorite_enabled: bool = False,
+                               advancing: bool | None = None, force: bool = False,
+                               expected_player=None):
     global _LAST_MEDIA_STATE_DETAILS
     try:
+        if expected_player is not None and expected_player is not android_player:
+            return
         ms = _get_session()
         if ms is None:
             return
         _ensure_action_constants()
         now = time.monotonic()
         position = int(max(0, position_ms or 0))
+        if duration_ms and duration_ms > 0:
+            position = min(position, int(duration_ms))
+            # SystemUI obtains its seekbar maximum from MediaMetadata, not
+            # PlaybackState. Preserve the cover and title while repairing it.
+            try:
+                metadata = ms.getMetadata()
+                key = MediaMetadata.METADATA_KEY_DURATION
+                if metadata is not None and metadata.getLong(key) != int(duration_ms):
+                    builder = MediaMetadataBuilder(metadata)
+                    builder.putLong(key, int(duration_ms))
+                    ms.setMetadata(builder.build())
+            except Exception:
+                pass
+        speed = 1.0 if is_playing and advancing is not False else 0.0
         state_code = PlaybackState.STATE_PLAYING if is_playing else PlaybackState.STATE_PAUSED
 
         # MediaSession interpolates a playing position at speed=1. It need
         # not be rebuilt every 0.3-0.5s. Paused position is stable until
         # seek/track changes; update immediately if that or state changes.
         last = _LAST_MEDIA_STATE_DETAILS
-        if last is not None:
+        if last is not None and not force:
             same_state = (
                 last["session_id"] == id(ms)
                 and last["playing"] == bool(is_playing)
+                and last.get("speed") == speed
                 and last["can_seek"] == bool(can_seek)
                 and last["duration"] == duration_ms
                 and last.get("repeat_enabled") == bool(repeat_enabled)
                 and last.get("favorite_enabled") == bool(favorite_enabled)
             )
             if same_state:
-                drift = abs(position - last["position"])
-                elapsed = now - last["at"]
-                if (not is_playing and drift < 1000) or (
-                    is_playing and elapsed < 7.0
-                    and abs(drift - elapsed * 1000) < 3000
-                ):
+                elapsed = max(0.0, now - last["at"])
+                predicted = last["position"] + elapsed * 1000 * speed
+                if duration_ms and duration_ms > 0:
+                    predicted = min(predicted, duration_ms)
+                # Keep signed displacement: a seek backwards cannot be
+                # mistaken for normal forward playback.
+                if ((speed == 0.0 and abs(position - predicted) < 100)
+                        or (speed > 0.0 and elapsed < 4.0
+                            and abs(position - predicted) < 750)):
                     return
 
         actions = (PlaybackState.ACTION_PLAY | PlaybackState.ACTION_PAUSE |
@@ -2062,7 +2084,6 @@ def update_media_session_state(is_playing: bool, position_ms: int = 0,
             actions |= PlaybackState.ACTION_SEEK_TO
         pb = PlaybackStateBuilder()
         pb.setActions(actions)
-        speed = 1.0 if is_playing else 0.0
         pb.setState(state_code, position, float(speed))
         # Android 13's SystemUI builds the fourth/fifth media-card slots
         # from PlaybackState CustomActions. The user's own drawable files
@@ -2084,7 +2105,7 @@ def update_media_session_state(is_playing: bool, position_ms: int = 0,
             "can_seek": bool(can_seek), "duration": duration_ms,
             "repeat_enabled": bool(repeat_enabled),
             "favorite_enabled": bool(favorite_enabled),
-            "position": position, "at": now,
+            "position": position, "at": now, "speed": speed,
         }
         vlog("[MS] playback state set")
     except Exception as e:
