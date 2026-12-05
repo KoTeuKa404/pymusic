@@ -824,9 +824,8 @@ def _patch_audio_screen() -> bool:
                 daemon=True,
             ).start()
 
-        player_cls._prefetch_next_track_audio = (
-            prefetch_next_url_only
-        )
+        if not getattr(player_cls, "_pymusic_current_related_v4", False):
+            player_cls._prefetch_next_track_audio = prefetch_next_url_only
 
         # Core cache scheduling already delays downloads and accepts gen.
         # Do not wrap it or discard the playback generation.

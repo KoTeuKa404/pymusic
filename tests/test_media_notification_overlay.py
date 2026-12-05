@@ -143,6 +143,36 @@ class NativeLayerAndNotificationTests(unittest.TestCase):
         self.assertFalse(ns["_webview_shown"])
         self.assertIn("stop", events)
 
+    def test_decoder_cleanup_keeps_wake_lock_until_stop(self):
+        calls = []
+        owner = SimpleNamespace(_update_ev=None, _refresh_ev=None,
+                                _stop_buffer_watchdog=lambda: None)
+        cleanup = isolate("audio_screen.py", "_pre_start_cleanup", {
+            "ma": SimpleNamespace(_mp_reset_release=lambda: calls.append("reset"),
+                                  release_wake_lock=lambda: calls.append("release"))
+        })
+        cleanup(owner)
+        self.assertEqual(calls, ["reset"])
+
+    def test_background_prefetch_is_independent_of_kivy_clock(self):
+        calls = []
+        owner = SimpleNamespace(_is_current_gen=lambda gen: gen == 7, _auto_skip=True,
+                                repeat=False, _playback_desired=True, _user_paused=False,
+                                _app_in_background=True, _related_items=[{"url": "next"}],
+                                _next_prefetch_requested_gen=-1, playlist=[],
+                                _prefetch_next_track_audio=lambda: calls.append("prefetch"))
+        method = isolate("audio_screen.py", "_maybe_prefetch_next_audio", {
+            "ma": SimpleNamespace(is_metered_connection=lambda: False,
+                                  is_network_available=lambda: True)
+        })
+        method(owner, 10000, 30000, 7)
+        method(owner, 11000, 30000, 7)
+        self.assertEqual(calls, ["prefetch"])
+        owner._next_prefetch_requested_gen = -1
+        owner._user_paused = True
+        method(owner, 11000, 30000, 7)
+        self.assertEqual(calls, ["prefetch"])
+
     def test_cover_timeline_does_not_depend_on_video_surface(self):
         bar = SimpleNamespace(height=0, opacity=0, disabled=True)
         owner = SimpleNamespace(ids={"progress_bar": bar}, _last_video_url="track",
