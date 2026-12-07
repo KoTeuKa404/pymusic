@@ -1648,7 +1648,7 @@ class AudioPlayerScreen(Screen):
         self._last_bg_resume_ts = time.time()
         try:
             self._video_was_active = bool(self._video_active)
-            if self._video_active:
+            if self._video_active or getattr(self, "_pymusic_video_starting", False) or getattr(self, "_video_launch_requested_gen", -1) == self._load_gen:
                 self._video_resume_url = self._last_video_url
                 self._video_resume_gen = int(self._load_gen)
                 self._set_video_mode(False)
@@ -1717,6 +1717,7 @@ class AudioPlayerScreen(Screen):
                 lambda _dt: self._set_video_controls_visible(True)
                 if self._is_screen_active() else None, 0.16,
             )
+            Clock.schedule_once(self._align_video_to_thumb, 0.21)
         if _current_video_url_of(self):
             self._ensure_related_current_v4(force=False)
         for delay in (0.0, 0.12, 0.5):
