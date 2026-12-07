@@ -1209,9 +1209,9 @@ class AudioPlayerScreen(Screen):
         self._audio_ready_for_extras_gen = -1
 
         self._resume_pos_ms = 0      # позиція для резюму після падіння/паузи
-        # Android mobile/capped data: start in audio-only mode by default.
-        # The video toggle still enables it explicitly on demand.
-        self._video_enabled = not bool(ma.is_metered_connection())
+        # Video is the default on the player screen. The explicit toggle
+        # remains authoritative; metered links only delay video startup.
+        self._video_enabled = True
         self._bg_tick_ev = Clock.schedule_interval(self._background_tick, 1.0)
         self._audio_cache_inflight = set()
         self._last_good_dur_ms = 0
@@ -1393,7 +1393,7 @@ class AudioPlayerScreen(Screen):
             print("[VIDEO] on_kv_post bind err:", e)
         try:
             slider = self.ids.progress_slider
-            slider.bind(on_touch_down=lambda inst, touch: self._set_scrubbing(True) if inst.collide_point(*touch.pos) else None)
+            slider.bind(on_touch_down=lambda inst, touch: self._set_scrubbing(True) if not inst.disabled and inst.collide_point(*touch.pos) else None)
             slider.bind(on_touch_up=lambda inst, touch: self._set_scrubbing(False))
         except Exception:
             pass
@@ -1535,7 +1535,12 @@ class AudioPlayerScreen(Screen):
         Window.bind(on_touch_down=window_down, on_touch_up=touch_up)
 
     def _set_scrubbing(self, active: bool):
+        was_scrubbing = self._is_scrubbing
         self._is_scrubbing = bool(active)
+        if self._is_scrubbing:
+            self._set_video_controls_visible(True, auto_hide=False)
+        elif was_scrubbing:
+            self._set_video_controls_visible(True)
 
     def _audio_pos_ms(self) -> int:
         try:
@@ -1592,12 +1597,15 @@ class AudioPlayerScreen(Screen):
 
         self._ensure_video_player()
         Clock.schedule_once(self._align_video_to_thumb, 0.3)
-        if getattr(self, "_last_video_url", None) and self._video_enabled:
+        if getattr(self, "_last_video_url", None):
             Clock.schedule_once(
-                lambda _dt: self._set_video_controls_visible(
-                    True, auto_hide=not bool(self._user_paused)
-                ), 0.45,
+                lambda _dt: self._set_video_controls_visible(True)
+                if self._is_screen_active() else None, 0.45,
             )
+
+    def on_enter(self, *args):
+        # ScreenManager has finished the WebView -> player transition.
+        self._launch_video_after_audio_start(self._load_gen)
 
     def on_pre_leave(self):
         sheet = getattr(self, "_current_comments_popup_v4", None)
@@ -1701,52 +1709,14 @@ class AudioPlayerScreen(Screen):
             Clock.schedule_once(lambda dt: self._sync_thumb_now(), 0)
         except Exception:
             pass
-        try:
-            video_resume_started = False
-            if (
-                self._video_was_active
-                and self._video_resume_url
-                and self._video_resume_url == self._last_video_url
-                and int(self._video_resume_gen) == int(self._load_gen)
-            ):
-                self._video_was_active = False
-                if self._last_video_url and self._video_enabled:
-                    threading.Thread(
-                        target=lambda: self._auto_video_for_current(self._load_gen, sync_start=False),
-                        daemon=True, name="pymusic-resume-video",
-                    ).start()
-                    video_resume_started = True
-            else:
-                self._video_was_active = False
-            if (
-                not video_resume_started
-                and self._playback_desired
-                and not self._user_paused
-                and self._video_enabled
-                and self._last_video_url
-                and not self._video_active
-            ):
-                threading.Thread(
-                    target=lambda: self._auto_video_for_current(self._load_gen, sync_start=False),
-                    daemon=True, name="pymusic-resume-video",
-                ).start()
-        except Exception:
-            pass
-        # Android 13 may discard the SurfaceView holder during pause.
-        # Recreate/reposition the native touch controls on the audio screen
-        # even when playback was paused (then show the thumbnail beneath).
-        if (
-            self._is_screen_active()
-            and self._video_enabled
-            and self._last_video_url
-        ):
-            self._ensure_video_player()
+        self._video_was_active = False
+        # Reuse the same guarded launch path as a newly prepared track.
+        self._launch_video_after_audio_start(self._load_gen)
+        if self._is_screen_active() and self._last_video_url:
             Clock.schedule_once(
-                lambda _dt: self._set_video_controls_visible(
-                    True, auto_hide=not bool(self._user_paused)
-                ), 0.16,
+                lambda _dt: self._set_video_controls_visible(True)
+                if self._is_screen_active() else None, 0.16,
             )
-            Clock.schedule_once(self._align_video_to_thumb, 0.21)
         if _current_video_url_of(self):
             self._ensure_related_current_v4(force=False)
         for delay in (0.0, 0.12, 0.5):
@@ -2074,7 +2044,8 @@ class AudioPlayerScreen(Screen):
         bar = self.ids.get("progress_bar")
         if bar is None:
             return
-        show = bool(self._last_video_url and not self._video_active)
+        show = bool(self._last_video_url and not self._video_active
+                    and self._video_controls_visible)
         bar.height = dp(36) if show else 0
         bar.opacity = 1 if show else 0
         bar.disabled = not show
@@ -2104,6 +2075,9 @@ class AudioPlayerScreen(Screen):
             self._video_controls_ev = Clock.schedule_once(self._hide_video_controls, 5.0)
 
     def _hide_video_controls(self, dt):
+        if self._is_scrubbing:
+            self._set_video_controls_visible(True)
+            return
         self._set_video_controls_visible(False, auto_hide=False)
 
     def video_toggle_play(self):
@@ -5085,7 +5059,7 @@ class AudioPlayerScreen(Screen):
             return
         if not self._is_current_gen(gen) or not self._playback_desired:
             return
-        if not self._last_video_url:
+        if not self._last_video_url or not ma.is_network_available():
             return
         if not self._ensure_video_player():
             return
@@ -5472,17 +5446,26 @@ class AudioPlayerScreen(Screen):
         stale video or old CDN requests.
         """
         if (
-            not self._video_enabled or self._app_in_background
-            or str(getattr(self, "_stream_url", "") or "").startswith("file://")
-            or not self._is_screen_active()
+            not self._is_current_gen(gen) or not self._last_video_url
+            or not self._video_enabled or self._app_in_background
+            or not self._is_screen_active() or not self._playback_desired
+            or self._user_paused or not ma._is_prepared()
+            or not ma.is_network_available()
+            or self._video_active
+            or getattr(self, "_pymusic_video_starting", False)
             or getattr(self, "_video_launch_requested_gen", -1) == gen
         ):
             return
+        # A local audio file can still be paired with online video.
         self._video_launch_requested_gen = gen
+        ticket = int(getattr(self, "_video_launch_ticket", 0)) + 1
+        self._video_launch_ticket = ticket
 
         def worker():
             delay = 4.0 if ma.is_metered_connection() else 1.5
             time.sleep(delay)
+            if ticket != self._video_launch_ticket:
+                return
             if (
                 not self._is_current_gen(gen)
                 or not self._video_enabled
@@ -5491,7 +5474,9 @@ class AudioPlayerScreen(Screen):
                 or not self._playback_desired
                 or self._user_paused
                 or not ma._is_prepared()
+                or not ma.is_network_available()
             ):
+                self._video_launch_requested_gen = -1
                 return
             self._auto_video_for_current(gen, sync_start=False)
 
@@ -6071,6 +6056,12 @@ class AudioPlayerScreen(Screen):
         except Exception:
             pass
         if not video_on:
+            # Cancel delayed/extracting video work when leaving or disabling
+            # video. Returning to this track may launch a fresh request.
+            self._video_launch_ticket = int(getattr(self, "_video_launch_ticket", 0)) + 1
+            self._video_launch_requested_gen = -1
+            self._pymusic_video_start_request = int(getattr(self, "_pymusic_video_start_request", 0)) + 1
+            self._pymusic_video_starting = False
             self._set_video_controls_visible(False, auto_hide=False)
         else:
             self._sync_cover_timeline()
@@ -6298,6 +6289,7 @@ class AudioPlayerScreen(Screen):
         self._queue_metadata_layout(0.025)
         _player_likes_ensure_and_tune(self)
         _player_likes_reset_on_change(self)
+        self._set_video_controls_visible(True)
         Clock.schedule_once(lambda dt: self._sync_ui_loaded(), 0)
 
     def _sync_thumb_now(self):
@@ -6820,13 +6812,7 @@ class AudioPlayerScreen(Screen):
             # вмикаємо відео поверх поточного аудіо
             if not self._last_video_url:
                 return
-            if not self._ensure_video_player():
-                return
-            Clock.schedule_once(self._align_video_to_thumb, 0)
-            threading.Thread(
-                target=lambda: self._auto_video_for_current(self._load_gen, sync_start=False),
-                daemon=True,
-            ).start()
+            self._launch_video_after_audio_start(self._load_gen)
         else:
             # вимикаємо відео, залишаємо тільки аудіо
             try:
@@ -7097,6 +7083,8 @@ class AudioPlayerScreen(Screen):
             print("[VIDEO] optional resume failed:", type(exc).__name__)
         try:
             self._ui_set_playing(True)
+            if self._video_enabled and not self._video_active:
+                self._launch_video_after_audio_start(self._load_gen)
         except Exception as exc:
             print("[AUDIO] resume UI update failed:", type(exc).__name__)
 
