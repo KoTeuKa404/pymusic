@@ -1523,7 +1523,7 @@ class PlaybackRegressionTests(unittest.TestCase):
         code = (ROOT / "audio_screen.py").read_text(encoding="utf-8")
         media = (ROOT / "media_android.py").read_text(encoding="utf-8")
         self.assertIn("def is_metered_connection()", media)
-        self.assertIn("_video_enabled = not bool(ma.is_metered_connection())", code)
+        self.assertIn("self._video_enabled = True", code)
         self.assertIn("self._launch_video_after_audio_start(gen)", code)
         prepared = code.split("def _start_from_known_stream(", 1)[1].split(
             "def _audio_cache_dir(", 1

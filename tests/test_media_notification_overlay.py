@@ -176,7 +176,7 @@ class NativeLayerAndNotificationTests(unittest.TestCase):
     def test_cover_timeline_does_not_depend_on_video_surface(self):
         bar = SimpleNamespace(height=0, opacity=0, disabled=True)
         owner = SimpleNamespace(ids={"progress_bar": bar}, _last_video_url="track",
-                                _video_active=False)
+                                _video_active=False, _video_controls_visible=True)
         sync = isolate("audio_screen.py", "_sync_cover_timeline", {"dp": lambda n: n})
         sync(owner)
         self.assertEqual((bar.height, bar.opacity, bar.disabled), (36, 1, False))
@@ -186,9 +186,50 @@ class NativeLayerAndNotificationTests(unittest.TestCase):
         owner._video_active = False
         sync(owner)
         self.assertFalse(bar.disabled)
+        owner._video_controls_visible = False
+        sync(owner)
+        self.assertEqual((bar.height, bar.opacity, bar.disabled), (0, 0, True))
+        owner._video_controls_visible = True
+        sync(owner)
+        self.assertFalse(bar.disabled)
         owner._last_video_url = None
         sync(owner)
         self.assertTrue(bar.disabled)
+
+    def test_video_launch_allows_local_audio_with_network_and_cancels_stale_work(self):
+        jobs, launches = [], []
+        class DeferredThread:
+            def __init__(self, target, **kwargs):
+                self.target = target
+            def start(self):
+                jobs.append(self.target)
+        media = SimpleNamespace(_is_prepared=lambda: True,
+                                is_network_available=lambda: True,
+                                is_metered_connection=lambda: False)
+        launch = isolate("audio_screen.py", "_launch_video_after_audio_start", {
+            "ma": media, "time": SimpleNamespace(sleep=lambda _: None),
+            "threading": SimpleNamespace(Thread=DeferredThread),
+        })
+        owner = SimpleNamespace(_last_video_url="track", _stream_url="file:///audio.webm",
+                                _video_enabled=True, _app_in_background=False,
+                                _is_screen_active=lambda: True, _playback_desired=True,
+                                _user_paused=False, _video_active=False,
+                                _is_current_gen=lambda gen: gen == 7,
+                                _auto_video_for_current=lambda gen, **kw: launches.append(gen))
+        launch(owner, 7)
+        launch(owner, 7)
+        self.assertEqual(len(jobs), 1)
+        jobs[0]()
+        self.assertEqual(launches, [7])
+        owner._video_launch_requested_gen = -1
+        media.is_network_available = lambda: False
+        launch(owner, 7)
+        self.assertEqual(len(jobs), 1)
+        media.is_network_available = lambda: True
+        launch(owner, 7)
+        owner._video_launch_ticket += 1
+        jobs[-1]()
+        self.assertEqual(launches, [7])
 
     def test_paused_media_state_is_not_republished_every_half_second(self):
         class FakePlaybackState:
@@ -319,7 +360,8 @@ class NativeLayerAndNotificationTests(unittest.TestCase):
         )[0]
         self.assertIn("self._set_video_controls_visible(", resume)
         self.assertIn("self._align_video_to_thumb", resume)
-        self.assertIn("name=\"pymusic-resume-video\"", audio)
+        self.assertIn("self._launch_video_after_audio_start(self._load_gen)", resume)
+        self.assertIn('name="pymusic-video-after-audio"', audio)
         self.assertIn(
             'or bool(getattr(self, "_last_video_url", None))', audio
         )
