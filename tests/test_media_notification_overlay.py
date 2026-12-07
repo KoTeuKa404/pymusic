@@ -360,7 +360,8 @@ class NativeLayerAndNotificationTests(unittest.TestCase):
         )[0]
         self.assertIn("self._set_video_controls_visible(", resume)
         self.assertIn("self._align_video_to_thumb", resume)
-        self.assertIn("name=\"pymusic-resume-video\"", audio)
+        self.assertIn("self._launch_video_after_audio_start(self._load_gen)", resume)
+        self.assertIn('name="pymusic-video-after-audio"', audio)
         self.assertIn(
             'or bool(getattr(self, "_last_video_url", None))', audio
         )
