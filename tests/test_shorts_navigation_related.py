@@ -202,12 +202,13 @@ class ShortsAndNavigationTests(unittest.TestCase):
         self.assertEqual(holder.sm.current, "web")
         self.assertTrue(switch(holder, 1))
         self.assertEqual(holder.sm.current, "audio")
-        self.assertFalse(switch(holder, 1))
-        self.assertFalse(switch(holder, 1))
+        self.assertTrue(switch(holder, 1))
+        self.assertEqual(holder.sm.current, "web")
+        self.assertTrue(switch(holder, 1))
         self.assertTrue(switch(holder, -1))
         self.assertEqual(holder.sm.current, "web")
         self.assertFalse(switch(holder, -1))
-        self.assertEqual(transitions, ["audio", "web"])
+        self.assertEqual(transitions, ["audio", "web", "audio", "web"])
 
         for screen in ("shorts",):
             with self.subTest(screen=screen):
@@ -226,6 +227,7 @@ class ShortsAndNavigationTests(unittest.TestCase):
         # An audio-only/thumbnail screen always opens local Web Search.
         player._video_active = False
         holder.sm.current = "audio"
+        self.assertFalse(switch(holder, 1))
         self.assertTrue(switch(holder, -1))
         self.assertEqual(holder.sm.current, "search")
         self.assertFalse(switch(holder, -1))
@@ -238,6 +240,28 @@ class ShortsAndNavigationTests(unittest.TestCase):
         holder.set_screen = lambda name: None
         self.assertFalse(switch(holder, 1))
         self.assertEqual(holder.sm.current, "search")
+
+    def test_video_surface_swipe_is_not_a_transport_tap(self):
+        classify = isolate("video_player.py", "_classify_surface_gesture", {})
+        self.assertEqual(classify(-160, 10, .3, 1), "swipe_left")
+        self.assertEqual(classify(160, 10, .3, 1), "swipe_right")
+        self.assertEqual(classify(2, 3, .15, 1), "tap")
+        self.assertIsNone(classify(20, 180, .3, 1))
+        self.assertIsNone(classify(-160, 10, 1.1, 1))
+        self.assertIsNone(classify(30, 0, .3, 1))
+        calls = []
+        root = SimpleNamespace(sm=SimpleNamespace(current="audio"),
+                               set_screen=lambda name: calls.append(name))
+        tap = isolate("audio_screen.py", "_native_video_tap", {
+            "App": SimpleNamespace(get_running_app=lambda: SimpleNamespace(root=root)),
+            "Clock": SimpleNamespace(schedule_once=lambda fn, dt: fn(dt)),
+        })
+        owner = SimpleNamespace(_video_controls_visible=False)
+        tap(owner, "swipe_left")
+        self.assertEqual(calls, ["web"])
+        root.sm.current = "search"
+        tap(owner, "swipe_right")
+        self.assertEqual(calls, ["web"])
 
     def test_android_back_from_player_routes_to_search(self):
         calls = []
