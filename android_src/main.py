@@ -1204,17 +1204,19 @@ class RootLayout(MDBoxLayout):
             active = bool(getattr(player, "_video_active", False))
             if delta not in (-1, 1):
                 return False
-            # Either horizontal swipe on a playing video returns to YouTube.
-            # On artwork, retain the right-swipe shortcut to recent history.
-            if delta == 1 and not active:
-                return False
-            self.set_screen("web" if active else "search")
+            # Left is an explicit request for YouTube, including during
+            # audio preparation, before the native video surface is ready.
+            # Right on artwork remains the recent-history shortcut.
+            if delta == 1 or active:
+                self.set_screen("web", explicit=True)
+            else:
+                self.set_screen("search")
             return self.sm.current != "audio"
         # Web Search is a distinct local history screen. Swiping left
         # opens the actual YouTube browser instead of the audio player.
         if current == "search":
             if delta == 1:
-                self.set_screen("web")
+                self.set_screen("web", explicit=True)
                 return self.sm.current == "web"
             return False
         if current == "shorts":
@@ -1303,12 +1305,14 @@ class RootLayout(MDBoxLayout):
             0.04,
         )
 
-    def set_screen(self, name: str):
+    def set_screen(self, name: str, *, explicit=False):
         if name == "swipe_left":
             return self._switch_relative(1)
         if name == "swipe_right":
             return self._switch_relative(-1)
-        if name == "web":
+        if name == "web" and not explicit:
+            # Automatic entry can fall back offline; a deliberate swipe to
+            # YouTube must not silently change the destination to history.
             # The browsing side remains usable offline via the local search,
             # history and favorites screen instead of an empty native WebView.
             try:
@@ -1326,6 +1330,7 @@ class RootLayout(MDBoxLayout):
         if name in ("web", "search", "shorts"):
             self._active_tab = name
         previous = self.sm.current
+        print(f"[PLAYER-NAV] {previous} -> {name} explicit={bool(explicit)}")
         if previous in ("web", "shorts") and name in ("web", "shorts"):
             # No native hide/show cycle for a WebView-to-WebView transition.
             # On Android the decorated hide() can otherwise run after show(),
