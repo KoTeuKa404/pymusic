@@ -310,6 +310,7 @@ class YoutubeSearchScreen(MDScreen):
         self._continuation = None
         self._ytcfg = {}
         self._loading_more = False
+        self._search_generation = 0
         self._scroll_bound = False
 
     def on_kv_post(self, base_widget):
@@ -322,8 +323,18 @@ class YoutubeSearchScreen(MDScreen):
                 pass
 
     def on_pre_enter(self):
-        self.show_recent_videos()
+        # Every return to Web Search opens the local recent-video list.
+        # Invalidate outstanding search/pagination results before clearing it.
+        self._search_generation += 1
+        self._search_query = ""
+        self._continuation = None
+        self._ytcfg = {}
+        self._loading_more = False
+        self.ids.search_input.focus = False
+        self.ids.search_input.text = ""
         self.ids.search_history_box.clear_widgets()
+        self.show_recent_videos()
+        self.ids.results_scroll.scroll_y = 1.0
 
     def set_search_and_run(self, query):
         self.ids.search_input.text = query
@@ -364,18 +375,27 @@ class YoutubeSearchScreen(MDScreen):
 
     def perform_search(self, from_chip=False):
         query = self.ids.search_input.text.strip()
-        self.ids.results_grid.clear_widgets(); self.ids.search_history_box.clear_widgets()
-        if not query: return
+        self._search_generation += 1
+        generation = self._search_generation
         self._search_query = query
         self._continuation = None
         self._ytcfg = {}
         self._loading_more = False
+        self.ids.results_grid.clear_widgets(); self.ids.search_history_box.clear_widgets()
+        if not query:
+            self.show_recent_videos()
+            return
         if not from_chip:
             history = [q for q in load_search_history() if q != query]
             history.insert(0, query); save_search_history(history)
-        threading.Thread(target=self._fetch_results_thread, args=(query,), daemon=True).start()
+        threading.Thread(target=self._fetch_results_thread, args=(query, generation), daemon=True).start()
 
-    def _fetch_results_thread(self, query):
+    def _fetch_results_thread(self, query, generation=None):
+        def schedule_current(callback, delay=0):
+            def apply(dt):
+                if generation is None or generation == self._search_generation:
+                    callback(dt)
+            Clock.schedule_once(apply, delay)
         # A pasted Shorts link belongs to the vertical Shorts player, not
         # the generic audio-only watch?v= flow.
         parsed = urlparse(str(query or "").strip())
@@ -386,7 +406,7 @@ class YoutubeSearchScreen(MDScreen):
             }
             and re.fullmatch(r"/shorts/[A-Za-z0-9_-]{11}/?", parsed.path)
         ):
-            Clock.schedule_once(
+            schedule_current(
                 lambda _dt, url=query: self.open_shorts(url), 0
             )
             return
@@ -397,7 +417,7 @@ class YoutubeSearchScreen(MDScreen):
             if not re.fullmatch(r"RD[A-Za-z0-9_-]{1,160}", list_id):
                 list_id = "RD" + video_id
             mix_url = f"{canonical}&list={list_id}"
-            Clock.schedule_once(
+            schedule_current(
                 lambda _dt: self.open_playlist(
                     mix_url, "Мікс", start_video_id=video_id,
                     fallback_url=canonical,
@@ -428,7 +448,7 @@ class YoutubeSearchScreen(MDScreen):
                         normalized_watch_url = f"{normalized_watch_url}&list={playlist_id}"
                 if playlist_id:
                     playlist_url = f"https://www.youtube.com/playlist?list={playlist_id}"
-                    Clock.schedule_once(
+                    schedule_current(
                         lambda dt: self.open_playlist(
                             playlist_url,
                             "Черга",
@@ -438,7 +458,7 @@ class YoutubeSearchScreen(MDScreen):
                     )
                     return
                 if is_browse_album:
-                    Clock.schedule_once(
+                    schedule_current(
                         lambda dt: self.open_playlist(
                             query.strip(),
                             "Альбом",
@@ -448,14 +468,14 @@ class YoutubeSearchScreen(MDScreen):
                     )
                     return
                 if video_id:
-                    Clock.schedule_once(
+                    schedule_current(
                         lambda dt: self.play_audio(normalized_watch_url, f"Video {video_id}", "", "")
                     )
                     return
             except Exception:
                 pass
         videos, playlists, cont, cfg = fetch_youtube_results(query)
-        Clock.schedule_once(lambda dt: self._show_results_on_ui(videos, playlists, cont, cfg))
+        schedule_current(lambda dt: self._show_results_on_ui(videos, playlists, cont, cfg))
 
     def _render_results(self, grid, videos, playlists, *, add_headers: bool):
         if add_headers and playlists:
@@ -535,11 +555,23 @@ class YoutubeSearchScreen(MDScreen):
         if self._loading_more or not self._continuation or not self._search_query:
             return
         self._loading_more = True
-        threading.Thread(target=self._fetch_more_thread, daemon=True).start()
+        threading.Thread(target=self._fetch_more_thread,
+                         args=(self._search_generation, self._continuation, self._ytcfg or {}),
+                         daemon=True).start()
 
-    def _fetch_more_thread(self):
-        videos, playlists, cont = fetch_youtube_continuation(self._continuation, self._ytcfg or {})
-        Clock.schedule_once(lambda dt: self._append_results_on_ui(videos, playlists, cont))
+    def _fetch_more_thread(self, generation, continuation, cfg):
+        try:
+            videos, playlists, cont = fetch_youtube_continuation(continuation, cfg)
+        except Exception:
+            def failed(_dt):
+                if generation == self._search_generation:
+                    self._loading_more = False
+            Clock.schedule_once(failed, 0)
+            return
+        def apply(_dt):
+            if generation == self._search_generation:
+                self._append_results_on_ui(videos, playlists, cont)
+        Clock.schedule_once(apply, 0)
 
     def open_playlist(
         self,
@@ -1147,6 +1179,8 @@ class RootLayout(MDBoxLayout):
         self.sm.add_widget(YoutubeShortsScreen(name="shorts"))
         self.sm.add_widget(AudioPlayerScreen(name="audio"))
         self.add_widget(self.sm)
+        from kivy.core.window import Window
+        Window.bind(on_keyboard=self._on_player_back_key)
         # Persisted style is applied after the Kivy player widgets exist.
         Clock.schedule_once(
             lambda _dt: _ui_styles.bind_player(self.sm.get_screen("audio")),
@@ -1174,8 +1208,23 @@ class RootLayout(MDBoxLayout):
         index = self._swipe_order.index(current) + int(delta)
         if index < 0 or index >= len(self._swipe_order):
             return False
-        self.set_screen(self._swipe_order[index])
+        destination = self._swipe_order[index]
+        if current == "audio" and destination == "web":
+            player = self.sm.get_screen("audio")
+            if not bool(getattr(player, "_video_active", False)):
+                # The artwork/audio-only page returns to the native local
+                # search and recent history, not the online YouTube feed.
+                destination = "search"
+        self.set_screen(destination)
         return True
+
+    def _on_player_back_key(self, window, key, *args):
+        # SDL/Kivy maps Android Back to Escape. Java also routes native Back
+        # directly when the player screen owns focus.
+        if key in (27, 1073742094) and self.sm.current == "audio":
+            self.set_screen("search")
+            return True
+        return False
 
     def on_touch_down(self, touch):
         # The native WebView is above SDL and has its own Java touch router.
@@ -1263,6 +1312,11 @@ class RootLayout(MDBoxLayout):
             # or the offline search screen rather than directly to YouTube.
             self.sm.get_screen("web")._reset_after_shorts = True
         self.sm.current = name
+        try:
+            ma.activity.setPlayerScreenActive(name == "audio")
+        except Exception:
+            # Older native activity builds still have the Kivy Back handler.
+            pass
         try:
             ma.apply_light_system_bars()
         except Exception:

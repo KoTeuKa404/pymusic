@@ -23,6 +23,30 @@ public class MediaKeyActivity extends PythonActivity {
 
     private static final Object CRASH_FILE_LOCK = new Object();
     private static boolean crashHandlerInstalled = false;
+    private volatile boolean playerScreenActive = false;
+    private boolean playerBackDown = false;
+
+    // Python updates this flag on ScreenManager transitions. No Android
+    // view operations occur in this setter, so it is safe from the SDL thread.
+    public void setPlayerScreenActive(boolean active) {
+        playerScreenActive = active;
+    }
+
+    private void dispatchPlayerBack() {
+        Intent i = new Intent();
+        i.setAction("org.koteuka404.pymusic.WEB_MODE");
+        i.putExtra("mode", "search");
+        onNewIntent(i);
+    }
+
+    @Override
+    public void onBackPressed() {
+        if (playerScreenActive) {
+            dispatchPlayerBack();
+            return;
+        }
+        super.onBackPressed();
+    }
 
     private static File diagnosticsDir(Context context) {
         File base = null;
@@ -235,6 +259,17 @@ public class MediaKeyActivity extends PythonActivity {
     @Override
     public boolean dispatchKeyEvent(KeyEvent event) {
         int keyCode = event.getKeyCode();
+        if (keyCode == KeyEvent.KEYCODE_BACK) {
+            if (event.getAction() == KeyEvent.ACTION_DOWN && playerScreenActive) {
+                playerBackDown = true;
+                return true;
+            }
+            if (event.getAction() == KeyEvent.ACTION_UP && playerBackDown) {
+                playerBackDown = false;
+                if (!event.isCanceled() && playerScreenActive) dispatchPlayerBack();
+                return true;
+            }
+        }
         if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) {
             switch (keyCode) {
                 case KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE:
