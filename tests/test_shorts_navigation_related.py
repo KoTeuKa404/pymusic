@@ -209,7 +209,7 @@ class ShortsAndNavigationTests(unittest.TestCase):
         self.assertFalse(switch(holder, -1))
         self.assertEqual(transitions, ["audio", "web"])
 
-        for screen in ("search", "shorts"):
+        for screen in ("shorts",):
             with self.subTest(screen=screen):
                 holder.sm.current = screen
                 self.assertFalse(switch(holder, -1))
@@ -230,8 +230,13 @@ class ShortsAndNavigationTests(unittest.TestCase):
         self.assertEqual(holder.sm.current, "search")
         self.assertFalse(switch(holder, -1))
         self.assertTrue(switch(holder, 1))
+        self.assertEqual(holder.sm.current, "web")
+        self.assertTrue(switch(holder, 1))
         self.assertEqual(holder.sm.current, "audio")
         self.assertTrue(switch(holder, -1))
+        self.assertEqual(holder.sm.current, "search")
+        holder.set_screen = lambda name: None
+        self.assertFalse(switch(holder, 1))
         self.assertEqual(holder.sm.current, "search")
 
     def test_android_back_from_player_routes_to_search(self):

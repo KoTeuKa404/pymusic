@@ -1199,9 +1199,14 @@ class RootLayout(MDBoxLayout):
     def _switch_relative(self, delta: int) -> bool:
         """Switch between YouTube (left) and PyMusic (right), without wrapping."""
         current = self.sm.current
-        # Explicit search/Shorts views belong to the browsing side, but are
-        # never destinations of a horizontal swipe.
-        if current in ("search", "shorts"):
+        # Web Search is a distinct local history screen. Swiping left
+        # opens the actual YouTube browser instead of the audio player.
+        if current == "search":
+            if delta == 1:
+                self.set_screen("web")
+                return self.sm.current == "web"
+            return False
+        if current == "shorts":
             current = "web"
         if current not in self._swipe_order:
             return False

@@ -173,6 +173,27 @@ class NativeLayerAndNotificationTests(unittest.TestCase):
         method(owner, 11000, 30000, 7)
         self.assertEqual(calls, ["prefetch"])
 
+    def test_chapters_are_bounded_sorted_and_follow_seek_position(self):
+        import math
+        scope = {"math": math}
+        normalize = isolate("chapter_timeline.py", "normalize_chapters", scope)
+        title = isolate("chapter_timeline.py", "chapter_title", scope)
+        edges = isolate("chapter_timeline.py", "segment_edges", scope)
+        chapters = normalize([
+            {"start_time": 60, "title": "Second"},
+            {"start_time": 0, "title": " Intro "},
+            {"start_time": 60, "title": "duplicate"},
+            {"start_time": float("nan"), "title": "bad"},
+            {"start_time": -1, "title": "bad"},
+        ])
+        self.assertEqual(chapters, [(0, "Intro"), (60000, "Second")])
+        self.assertEqual(title(chapters, 59999), "Intro")
+        self.assertEqual(title(chapters, 60000), "Second")
+        self.assertEqual(edges(chapters, 100000), [0, 60000, 100000])
+        self.assertEqual(edges([], 100000), [0, 100000])
+        self.assertEqual(edges(chapters, 30000), [0, 30000])
+        self.assertEqual(normalize(None), [])
+
     def test_cover_timeline_does_not_depend_on_video_surface(self):
         layer = SimpleNamespace(opacity=0, disabled=True)
         owner = SimpleNamespace(ids={"cover_controls_layer": layer}, _last_video_url="track",

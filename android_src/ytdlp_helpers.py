@@ -220,6 +220,7 @@ def _cache_extracted_formats(video_url: str, info: dict) -> None:
     entry = {
         "formats": [dict(x) for x in formats if isinstance(x, dict)],
         "thumbnail": str((info or {}).get("thumbnail") or ""),
+        "chapters": (info or {}).get("chapters") or [],
     }
     # Capture the canonical channel link if yt-dlp already knows it, so a
     # tap on the current creator never needs an extra network request.
@@ -1243,6 +1244,7 @@ def extract_audio_info(video_url: str, *, prefer_compat: bool = False) -> Dict[s
         "upload_date": info.get("upload_date") or info.get("release_date") or "",
         "channel_thumb": channel_thumb,
         "related_videos": related_videos,
+        "chapters": info.get("chapters") or [],
         "expire_ts": expire_ts,
         "http_headers": headers,
         "format_id": selected_format_id,
@@ -1280,6 +1282,7 @@ def extract_video_info(video_url: str) -> Dict[str, Any]:
         "ignoreerrors": "only_download",
     }
     thumbnail = ""
+    chapters = []
     selected = []
     cached = _get_cached_formats(video_url)
     if cached:
@@ -1287,6 +1290,7 @@ def extract_video_info(video_url: str) -> Dict[str, Any]:
             cached.get("formats") or [], headers, limit=5
         )
         thumbnail = str(cached.get("thumbnail") or "")
+        chapters = cached.get("chapters") or []
         # An Android-only cache may contain just broken format 18. Let the
         # web/TV clients provide better candidates before using that stream.
         if selected and any(
@@ -1300,6 +1304,7 @@ def extract_video_info(video_url: str) -> Dict[str, Any]:
                 "thumb": thumbnail,
                 "format_id": first["format_id"],
                 "streams": selected,
+                "chapters": chapters,
             }
 
     fallback = selected
@@ -1312,6 +1317,7 @@ def extract_video_info(video_url: str) -> Dict[str, Any]:
             if not isinstance(info, dict):
                 continue
             thumbnail = thumbnail or str(info.get("thumbnail") or "")
+            chapters = info.get("chapters") or chapters
             streams = _video_stream_candidates(
                 info.get("formats") or [], headers, limit=5
             )
@@ -1347,6 +1353,7 @@ def extract_video_info(video_url: str) -> Dict[str, Any]:
         "thumb": thumbnail,
         "format_id": first["format_id"],
         "streams": selected,
+        "chapters": chapters,
     }
 
 
