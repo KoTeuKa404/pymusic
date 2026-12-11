@@ -1617,10 +1617,10 @@ class AudioPlayerScreen(Screen):
 
         self._ensure_video_player()
         Clock.schedule_once(self._align_video_to_thumb, 0.3)
-        if getattr(self, "_last_video_url", None):
+        if self._video_active and getattr(self, "_last_video_url", None):
             Clock.schedule_once(
                 lambda _dt: self._set_video_controls_visible(True)
-                if self._is_screen_active() else None, 0.45,
+                if self._is_screen_active() and self._video_active else None, 0.45,
             )
 
     def on_enter(self, *args):
@@ -1704,7 +1704,8 @@ class AudioPlayerScreen(Screen):
                 pass
             try:
                 self._ensure_video_player()
-                self._set_video_controls_visible(True)
+                if self._video_active:
+                    self._set_video_controls_visible(True)
                 Clock.schedule_once(self._align_video_to_thumb, 0.15)
             except Exception:
                 pass
@@ -1733,10 +1734,11 @@ class AudioPlayerScreen(Screen):
         # Reuse the same guarded launch path as a newly prepared track.
         self._launch_video_after_audio_start(self._load_gen)
         if self._is_screen_active() and self._last_video_url:
-            Clock.schedule_once(
-                lambda _dt: self._set_video_controls_visible(True)
-                if self._is_screen_active() else None, 0.16,
-            )
+            if self._video_active:
+                Clock.schedule_once(
+                    lambda _dt: self._set_video_controls_visible(True)
+                    if self._is_screen_active() and self._video_active else None, 0.16,
+                )
             Clock.schedule_once(self._align_video_to_thumb, 0.21)
         if _current_video_url_of(self):
             self._ensure_related_current_v4(force=False)
@@ -6305,7 +6307,7 @@ class AudioPlayerScreen(Screen):
         self._queue_metadata_layout(0.025)
         _player_likes_ensure_and_tune(self)
         _player_likes_reset_on_change(self)
-        self._set_video_controls_visible(True)
+        self._set_video_controls_visible(False, auto_hide=False)
         Clock.schedule_once(lambda dt: self._sync_ui_loaded(), 0)
 
     def _sync_thumb_now(self):
