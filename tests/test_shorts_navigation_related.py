@@ -176,6 +176,38 @@ class ShortsAndNavigationTests(unittest.TestCase):
         self.assertEqual(root._active_tab, "search")
         self.assertEqual(calls, ["bars"])
 
+    def test_explicit_youtube_swipe_does_not_depend_on_video_ready_or_network_probe(self):
+        player = SimpleNamespace(_video_active=False, _video_enabled=True)
+        manager = SimpleNamespace(current="audio",
+                                  screen_names=("search", "web", "shorts", "audio"),
+                                  get_screen=lambda name: player)
+        root = SimpleNamespace(sm=manager, _active_tab="web", _swipe_order=("web", "audio"))
+        checks = []
+        def offline():
+            checks.append("network")
+            return False
+        go = isolate("main.py", "set_screen", {
+            "ma": SimpleNamespace(is_network_available=offline,
+                                  apply_light_system_bars=lambda: None)
+        })
+        switch = isolate("main.py", "_switch_relative", {})
+        root.set_screen = lambda name, **kwargs: go(root, name, **kwargs)
+        root._switch_relative = lambda delta: switch(root, delta)
+        # Full route, not a mocked destination: explicit swipe is preserved
+        # even with the decoder unprepared and a false connectivity result.
+        go(root, "swipe_left")
+        self.assertEqual(manager.current, "web")
+        self.assertEqual(checks, [])
+        manager.current = "audio"
+        go(root, "swipe_right")
+        self.assertEqual(manager.current, "search")
+        go(root, "swipe_left")
+        self.assertEqual(manager.current, "web")
+        manager.current = "audio"
+        go(root, "web")
+        self.assertEqual(manager.current, "search")
+        self.assertEqual(checks, ["network"])
+
     def test_swipe_navigation_is_bounded_and_directional(self):
         switch = isolate("main.py", "_switch_relative", {})
         module = ast.parse((ANDROID / "main.py").read_text(encoding="utf-8"))
@@ -193,7 +225,7 @@ class ShortsAndNavigationTests(unittest.TestCase):
             _swipe_order=swipe_order,
         )
         transitions = []
-        def set_screen(name):
+        def set_screen(name, **kwargs):
             transitions.append(name)
             holder.sm.current = name
         holder.set_screen = set_screen
@@ -227,7 +259,10 @@ class ShortsAndNavigationTests(unittest.TestCase):
         # An audio-only/thumbnail screen always opens local Web Search.
         player._video_active = False
         holder.sm.current = "audio"
-        self.assertFalse(switch(holder, 1))
+        self.assertTrue(switch(holder, 1))
+        self.assertEqual(holder.sm.current, "web")
+        self.assertTrue(switch(holder, 1))
+        self.assertEqual(holder.sm.current, "audio")
         self.assertTrue(switch(holder, -1))
         self.assertEqual(holder.sm.current, "search")
         self.assertFalse(switch(holder, -1))
@@ -237,7 +272,7 @@ class ShortsAndNavigationTests(unittest.TestCase):
         self.assertEqual(holder.sm.current, "audio")
         self.assertTrue(switch(holder, -1))
         self.assertEqual(holder.sm.current, "search")
-        holder.set_screen = lambda name: None
+        holder.set_screen = lambda name, **kwargs: None
         self.assertFalse(switch(holder, 1))
         self.assertEqual(holder.sm.current, "search")
 
@@ -251,17 +286,17 @@ class ShortsAndNavigationTests(unittest.TestCase):
         self.assertIsNone(classify(30, 0, .3, 1))
         calls = []
         root = SimpleNamespace(sm=SimpleNamespace(current="audio"),
-                               set_screen=lambda name: calls.append(name))
+                               set_screen=lambda name, **kwargs: calls.append((name, kwargs)))
         tap = isolate("audio_screen.py", "_native_video_tap", {
             "App": SimpleNamespace(get_running_app=lambda: SimpleNamespace(root=root)),
             "Clock": SimpleNamespace(schedule_once=lambda fn, dt: fn(dt)),
         })
         owner = SimpleNamespace(_video_controls_visible=False)
         tap(owner, "swipe_left")
-        self.assertEqual(calls, ["web"])
+        self.assertEqual(calls, [("web", {"explicit": True})])
         root.sm.current = "search"
         tap(owner, "swipe_right")
-        self.assertEqual(calls, ["web"])
+        self.assertEqual(calls, [("web", {"explicit": True})])
 
     def test_android_back_from_player_routes_to_search(self):
         calls = []

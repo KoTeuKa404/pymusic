@@ -2025,7 +2025,7 @@ class AudioPlayerScreen(Screen):
                     app = App.get_running_app()
                     root = getattr(app, "root", None)
                     if root is not None and root.sm.current == "audio":
-                        root.set_screen("web")
+                        root.set_screen("web", explicit=True)
                 Clock.schedule_once(open_youtube, 0)
                 return
             if not self._video_controls_visible:
