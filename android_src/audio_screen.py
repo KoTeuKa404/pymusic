@@ -10,8 +10,10 @@ from kivy.app import App
 from kivy.metrics import dp
 from kivy.factory import Factory
 from kivy.uix.widget import Widget
-from kivy.properties import ObjectProperty, StringProperty, BooleanProperty
-from kivy.graphics import Color, Rectangle, RoundedRectangle
+from kivy.properties import ObjectProperty, StringProperty, BooleanProperty, ListProperty
+from kivy.graphics import Color, Rectangle, RoundedRectangle, Ellipse, InstructionGroup
+from kivy.uix.slider import Slider
+from chapter_timeline import normalize_chapters, chapter_title, segment_edges
 from kivy.uix.modalview import ModalView
 from kivy.uix.scrollview import ScrollView
 from kivy.uix.button import Button
@@ -831,6 +833,53 @@ def _current_fetch_comments(video_url: str, limit: int = 3):
 
 _current_comments_worker_lock = threading.Lock()
 
+class ChapterProgressSlider(Slider):
+    chapters = ListProperty([])
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self._track_graphics = InstructionGroup()
+        self.canvas.after.add(self._track_graphics)
+        self.bind(pos=self._redraw_track, size=self._redraw_track,
+                  value=self._redraw_track, max=self._redraw_track,
+                  chapters=self._redraw_track, padding=self._redraw_track)
+        self._redraw_track()
+
+    def _redraw_track(self, *_):
+        group = self._track_graphics
+        group.clear()
+        duration = max(1, int(self.max * 1000))
+        edges = segment_edges(self.chapters, duration)
+        left = self.x + self.padding
+        width = max(0, self.width - 2 * self.padding)
+        played = max(0.0, min(1.0, self.value / max(1.0, self.max)))
+        thickness = dp(3)
+        y = self.center_y - thickness / 2
+        for index, (start, end) in enumerate(zip(edges, edges[1:])):
+            x1 = left + width * start / duration
+            x2 = left + width * end / duration
+            gap = min(dp(1.5), (x2 - x1) / 4)
+            if index:
+                x1 += gap
+            if index < len(edges) - 2:
+                x2 -= gap
+            if x2 <= x1:
+                continue
+            group.add(Color(1, 1, 1, .38))
+            group.add(Rectangle(pos=(x1, y), size=(x2-x1, thickness)))
+            red_width = max(0, min(x2, left + width * played) - x1)
+            if red_width:
+                group.add(Color(1, 0, .2, 1))
+                group.add(Rectangle(pos=(x1, y), size=(red_width, thickness)))
+        group.add(Color(1, 0, .2, 1))
+        thumb = dp(12)
+        group.add(Ellipse(pos=(left + width * played - thumb/2,
+                               self.center_y - thumb/2), size=(thumb, thumb)))
+
+
+Factory.register("ChapterProgressSlider", cls=ChapterProgressSlider)
+
+
 class CoverControlsLayer(FloatLayout):
     """A hidden cover overlay must let touches reach the artwork below."""
     def on_touch_down(self, touch):
@@ -1199,6 +1248,7 @@ class AudioPlayerScreen(Screen):
         self._expire_ts = None
         self._headers = {}
         self._last_video_url = None
+        self._timeline_chapters = []
 
         self._media_session = None
         self._art_path = None
@@ -1391,6 +1441,7 @@ class AudioPlayerScreen(Screen):
             return True
         try:
             self._video_player = AndroidVideoPlayer()
+            self._video_player.set_native_chapters(self._timeline_chapters)
             self._video_player.set_tap_callback(self._native_video_tap)
             self._video_player.set_seek_callback(
                 lambda pos_ms: Clock.schedule_once(lambda dt: self.seek(float(pos_ms) / 1000.0), 0)
@@ -1415,6 +1466,7 @@ class AudioPlayerScreen(Screen):
             slider = self.ids.progress_slider
             slider.bind(on_touch_down=lambda inst, touch: self._set_scrubbing(True) if not inst.disabled and inst.collide_point(*touch.pos) else None)
             slider.bind(on_touch_up=lambda inst, touch: self._set_scrubbing(False))
+            slider.bind(value=lambda inst, value: self._update_cover_timecode(value * 1000))
         except Exception:
             pass
 
@@ -2062,6 +2114,31 @@ class AudioPlayerScreen(Screen):
             self.video_toggle_play()
         self._set_video_controls_visible(True)
 
+    def _accept_timeline_chapters(self, raw, gen):
+        if not self._is_current_gen(gen):
+            return
+        chapters = normalize_chapters(raw)
+        if chapters:
+            self._timeline_chapters = chapters
+            self._sync_timeline_chapters()
+
+    def _sync_timeline_chapters(self):
+        chapters = list(self._timeline_chapters)
+        slider = self.ids.get("progress_slider")
+        if slider is not None:
+            slider.chapters = chapters
+        if self._video_player is not None:
+            self._video_player.set_native_chapters(chapters)
+
+    def _update_cover_timecode(self, position):
+        label = self.ids.get("chapter_time_label")
+        if label is None:
+            return
+        dur = int(self.ids.progress_slider.max * 1000)
+        position = max(0, min(int(position), dur))
+        title = chapter_title(self._timeline_chapters, position)
+        label.text = title
+
     def _sync_cover_timeline(self):
         """Show all cover controls together; native video has its own overlay."""
         layer = self.ids.get("cover_controls_layer")
@@ -2607,6 +2684,8 @@ class AudioPlayerScreen(Screen):
         if _clear:
             self._playlist_url = None
         self._last_video_url = video_url
+        self._timeline_chapters = []
+        Clock.schedule_once(lambda _dt: self._sync_timeline_chapters(), 0)
         self._audio_play_request_t0 = time.monotonic()
         self._audio_first_progress_gen = -1
         self._audio_source_attempts = set()
@@ -5127,6 +5206,10 @@ class AudioPlayerScreen(Screen):
                 info_v = ydlh.safe_extract_video_info(track_url) or {}
                 if not current_request():
                     return
+                if info_v.get("chapters"):
+                    Clock.schedule_once(
+                        lambda _dt: self._accept_timeline_chapters(info_v["chapters"], gen)
+                        if current_request() else None, 0)
                 streams = list(info_v.get("streams") or [])
                 if not streams and info_v.get("video_url"):
                     streams = [{
@@ -5652,6 +5735,9 @@ class AudioPlayerScreen(Screen):
             if not self._is_current_gen(gen):
                 return
 
+            if info.get("chapters"):
+                Clock.schedule_once(
+                    lambda _dt: self._accept_timeline_chapters(info["chapters"], gen), 0)
             self._stream_url = info["audio_url"]
             getattr(self, "_audio_source_attempts", set()).add(self._stream_url)
             self._stream_format_id = str(info.get("format_id") or "")
@@ -5993,6 +6079,8 @@ class AudioPlayerScreen(Screen):
             if not self._is_scrubbing:
                 self.ids.progress_slider.value = min(pos / 1000.0, self.ids.progress_slider.max)
             self._sync_cover_timeline()
+            self._sync_timeline_chapters()
+            self._update_cover_timecode(pos)
             self.ids.repeat_btn.source = "ico/icorepeat_active.png" if self.repeat else "ico/icorepeat.png"
             inline_repeat = self.ids.get("repeat_inline_btn")
             if inline_repeat:

@@ -7,6 +7,7 @@ from kivy.clock import Clock
 from collections import deque
 
 import ytdlp_helpers as ydlh
+from chapter_timeline import chapter_title
 try:
     import media_android as ma
 except Exception:
@@ -33,7 +34,7 @@ LinearLayout = autoclass("android.widget.LinearLayout")
 LinearLayoutLayoutParams = autoclass("android.widget.LinearLayout$LayoutParams")
 TextView = autoclass("android.widget.TextView")
 ImageButton = autoclass("android.widget.ImageButton")
-SeekBar = autoclass("android.widget.SeekBar")
+SeekBar = autoclass("org.koteuka404.pymusic.ChapterSeekBar")
 R_draw = autoclass("android.R$drawable")
 Gravity = autoclass("android.view.Gravity")
 Uri = autoclass("android.net.Uri")
@@ -104,6 +105,7 @@ class AndroidVideoPlayer:
         self._native_seek_dragging = False
         self._native_current_time = None
         self._native_total_time = None
+        self._native_chapters = []
         # An Android SurfaceView can exist while its native Surface has been
         # destroyed (especially after GONE/INVISIBLE during navigation).
         # Never attach MediaPlayer to a released Surface.
@@ -251,6 +253,13 @@ class AndroidVideoPlayer:
             return f"{hours}:{minutes:02d}:{seconds:02d}"
         return f"{minutes}:{seconds:02d}"
 
+    @run_on_ui_thread
+    def set_native_chapters(self, chapters):
+        self._native_chapters = list(chapters)
+        if self._native_seek_bar is not None:
+            self._native_seek_bar.setChapterStarts(",".join(str(start) for start, _ in chapters))
+        self._set_native_time_text()
+
     def _set_native_time_text(self, current_ms=None, total_ms=None):
         # Keep the most recent values until Android has created the TextViews.
         if current_ms is not None:
@@ -258,10 +267,14 @@ class AndroidVideoPlayer:
         if total_ms is not None:
             self._pymusic_timeline_total_ms = max(0, int(total_ms or 0))
         try:
-            if current_ms is not None and self._native_current_time is not None:
-                self._native_current_time.setText(String(self._format_time_ms(int(current_ms or 0))))
-            if total_ms is not None and self._native_total_time is not None:
-                self._native_total_time.setText(String(self._format_time_ms(int(total_ms or 0))))
+            position = int(getattr(self, "_pymusic_timeline_current_ms", 0))
+            duration = int(getattr(self, "_pymusic_timeline_total_ms", 0))
+            title = chapter_title(self._native_chapters, position)
+            text = self._format_time_ms(position) + " / " + self._format_time_ms(duration)
+            if title:
+                text += "  •  " + title
+            if self._native_current_time is not None:
+                self._native_current_time.setText(String(text))
         except Exception:
             pass
 
@@ -366,17 +379,17 @@ class AndroidVideoPlayer:
         """Use Android's own track, red tint, and a small red drag thumb."""
         try:
             activity = PythonActivity.mActivity
-            seek_bar.setProgressTintList(ColorStateList.valueOf(Color.argb(255, 255, 0, 0)))
-            seek_bar.setProgressBackgroundTintList(ColorStateList.valueOf(Color.argb(145, 225, 225, 225)))
+            seek_bar.setProgressTintList(ColorStateList.valueOf(Color.TRANSPARENT))
+            seek_bar.setProgressBackgroundTintList(ColorStateList.valueOf(Color.TRANSPARENT))
             try:
-                seek_bar.setSecondaryProgressTintList(ColorStateList.valueOf(Color.argb(120, 255, 255, 255)))
+                seek_bar.setSecondaryProgressTintList(ColorStateList.valueOf(Color.TRANSPARENT))
             except Exception:
                 pass
             active = bool(getattr(self, "_native_seek_dragging", False))
-            thumb_size = self._native_dp_px(activity, 13 if active else 7)
+            thumb_size = self._native_dp_px(activity, 15 if active else 12)
             thumb = GradientDrawable()
             thumb.setShape(GradientDrawable.OVAL)
-            thumb.setColor(Color.argb(255, 255, 0, 0))
+            thumb.setColor(Color.argb(255, 255, 0, 51))
             thumb.setSize(thumb_size, thumb_size)
             seek_bar.setThumb(thumb)
             seek_bar.setThumbOffset(thumb_size // 2)
@@ -384,7 +397,8 @@ class AndroidVideoPlayer:
             hit_height = self._native_dp_px(activity, 32)
             seek_bar.setMinHeight(hit_height)
             seek_bar.setMaxHeight(hit_height)
-            seek_bar.setPadding(0, 0, 0, 0)
+            inset = self._native_dp_px(activity, 7)
+            seek_bar.setPadding(inset, 0, inset, 0)
             seek_bar.setClickable(True)
             seek_bar.setFocusable(False)
             seek_bar.setVisibility(View.VISIBLE)
@@ -410,21 +424,19 @@ class AndroidVideoPlayer:
             row = cast('android.widget.LinearLayout', parent)
             activity = PythonActivity.mActivity
             px = self._native_dp_px
-            for label, alpha in ((current, 245), (total, 220)):
-                if label is None:
-                    continue
-                label.setVisibility(View.VISIBLE)
-                label.setAlpha(1.0)
-                label.setTextColor(Color.argb(alpha, 255, 255, 255))
-                label.setTextSize(12.0)
-                label.setGravity(Gravity.CENTER)
-                label.setShadowLayer(3.0, 0.0, 1.0, Color.argb(220, 0, 0, 0))
             if current is not None:
-                current.setLayoutParams(LinearLayoutLayoutParams(px(activity, 46), px(activity, 32)))
-            seek_bar.setLayoutParams(LinearLayoutLayoutParams(0, px(activity, 32), 1.0))
+                current.setVisibility(View.VISIBLE)
+                current.setTextColor(Color.WHITE)
+                current.setTextSize(12.0)
+                current.setSingleLine(True)
+                current.setEllipsize(autoclass("android.text.TextUtils$TruncateAt").END)
+                current.setGravity(Gravity.LEFT | Gravity.CENTER_VERTICAL)
+                current.setShadowLayer(3.0, 0.0, 1.0, Color.argb(220, 0, 0, 0))
+                current.setLayoutParams(LinearLayoutLayoutParams(-1, px(activity, 22)))
+            seek_bar.setLayoutParams(LinearLayoutLayoutParams(-1, px(activity, 26)))
             if total is not None:
-                total.setLayoutParams(LinearLayoutLayoutParams(px(activity, 46), px(activity, 32)))
-            row.setOrientation(LinearLayout.HORIZONTAL)
+                total.setVisibility(View.GONE)
+            row.setOrientation(LinearLayout.VERTICAL)
             row.setGravity(Gravity.CENTER_VERTICAL)
             row.setPadding(px(activity, 4), 0, px(activity, 4), 0)
             row.setVisibility(View.VISIBLE)
@@ -432,7 +444,7 @@ class AndroidVideoPlayer:
             params = row.getLayoutParams()
             if params is not None:
                 params.width = FrameLayoutLayoutParams.MATCH_PARENT
-                params.height = px(activity, 36)
+                params.height = px(activity, 48)
                 params.gravity = Gravity.BOTTOM
                 params.bottomMargin = 0
                 row.setLayoutParams(params)
@@ -576,7 +588,7 @@ class AndroidVideoPlayer:
             overlay.addView(bar, bar_params)
 
             progress_row = LinearLayout(activity)
-            progress_row.setOrientation(LinearLayout.HORIZONTAL)
+            progress_row.setOrientation(LinearLayout.VERTICAL)
             progress_row.setGravity(Gravity.CENTER_VERTICAL)
             progress_row.setPadding(10, 0, 10, 0)
 
@@ -590,6 +602,7 @@ class AndroidVideoPlayer:
             seek_bar = SeekBar(activity)
             seek_bar.setMax(1)
             seek_bar.setProgress(0)
+            seek_bar.setChapterStarts(",".join(str(start) for start, _ in self._native_chapters))
             try:
                 seek_bar.setSplitTrack(False)
             except Exception:
@@ -606,9 +619,10 @@ class AndroidVideoPlayer:
             total_time.setGravity(Gravity.CENTER)
             self._native_total_time = total_time
 
-            progress_row.addView(current_time, LinearLayoutLayoutParams(100, 42))
-            progress_row.addView(seek_bar, LinearLayoutLayoutParams(0, 42, 1.0))
-            progress_row.addView(total_time, LinearLayoutLayoutParams(100, 42))
+            progress_row.addView(current_time, LinearLayoutLayoutParams(-1, 42))
+            progress_row.addView(seek_bar, LinearLayoutLayoutParams(-1, 42))
+            total_time.setVisibility(View.GONE)
+            progress_row.addView(total_time, LinearLayoutLayoutParams(0, 0))
 
             progress_params = FrameLayoutLayoutParams(
                 FrameLayoutLayoutParams.MATCH_PARENT,
