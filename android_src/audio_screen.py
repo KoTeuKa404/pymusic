@@ -831,6 +831,26 @@ def _current_fetch_comments(video_url: str, limit: int = 3):
 
 _current_comments_worker_lock = threading.Lock()
 
+class CoverControlsLayer(FloatLayout):
+    """A hidden cover overlay must let touches reach the artwork below."""
+    def on_touch_down(self, touch):
+        if self.disabled:
+            return False
+        return super().on_touch_down(touch)
+
+    def on_touch_move(self, touch):
+        if self.disabled:
+            return False
+        return super().on_touch_move(touch)
+
+    def on_touch_up(self, touch):
+        if self.disabled:
+            return False
+        return super().on_touch_up(touch)
+
+
+Factory.register("CoverControlsLayer", cls=CoverControlsLayer)
+
 # ==================== STABLE LOCAL THUMBNAIL WIDGET ====================
 
 class ThumbImage(Widget):
@@ -2041,15 +2061,14 @@ class AudioPlayerScreen(Screen):
         self._set_video_controls_visible(True)
 
     def _sync_cover_timeline(self):
-        """Keep the audio timeline usable even when no native video exists."""
-        bar = self.ids.get("progress_bar")
-        if bar is None:
+        """Show all cover controls together; native video has its own overlay."""
+        layer = self.ids.get("cover_controls_layer")
+        if layer is None:
             return
         show = bool(self._last_video_url and not self._video_active
                     and self._video_controls_visible)
-        bar.height = dp(36) if show else 0
-        bar.opacity = 1 if show else 0
-        bar.disabled = not show
+        layer.opacity = 1 if show else 0
+        layer.disabled = not show
 
     def _set_video_controls_visible(self, visible: bool, auto_hide: bool = True):
         self._video_controls_visible = bool(visible)
@@ -2083,18 +2102,14 @@ class AudioPlayerScreen(Screen):
 
     def video_toggle_play(self):
         self.toggle_play_pause()
+        self._set_video_controls_visible(True)
 
     def video_seek(self, delta_sec: int):
+        # Share the bounded seek path with the slider and MediaSession.
         try:
-            pos = ma.android_player.getCurrentPosition() if ma.android_player else 0
-        except Exception:
-            pos = 0
-        target = max(0, int(pos + (delta_sec * 1000)))
-        try:
-            ma._mp_seek_to(target)
-            self._resume_pos_ms = target
-            if self._video_player and self._video_enabled:
-                self._video_player.seek_to(target)
+            if ma.android_player and ma._is_prepared():
+                pos = int(ma.android_player.getCurrentPosition() or 0)
+                self.seek(pos / 1000.0 + delta_sec)
         except Exception:
             pass
         self._set_video_controls_visible(True)
