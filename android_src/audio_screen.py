@@ -831,6 +831,26 @@ def _current_fetch_comments(video_url: str, limit: int = 3):
 
 _current_comments_worker_lock = threading.Lock()
 
+class CoverControlsLayer(FloatLayout):
+    """A hidden cover overlay must let touches reach the artwork below."""
+    def on_touch_down(self, touch):
+        if self.disabled:
+            return False
+        return super().on_touch_down(touch)
+
+    def on_touch_move(self, touch):
+        if self.disabled:
+            return False
+        return super().on_touch_move(touch)
+
+    def on_touch_up(self, touch):
+        if self.disabled:
+            return False
+        return super().on_touch_up(touch)
+
+
+Factory.register("CoverControlsLayer", cls=CoverControlsLayer)
+
 # ==================== STABLE LOCAL THUMBNAIL WIDGET ====================
 
 class ThumbImage(Widget):
@@ -1597,10 +1617,10 @@ class AudioPlayerScreen(Screen):
 
         self._ensure_video_player()
         Clock.schedule_once(self._align_video_to_thumb, 0.3)
-        if getattr(self, "_last_video_url", None):
+        if self._video_active and getattr(self, "_last_video_url", None):
             Clock.schedule_once(
                 lambda _dt: self._set_video_controls_visible(True)
-                if self._is_screen_active() else None, 0.45,
+                if self._is_screen_active() and self._video_active else None, 0.45,
             )
 
     def on_enter(self, *args):
@@ -1684,7 +1704,8 @@ class AudioPlayerScreen(Screen):
                 pass
             try:
                 self._ensure_video_player()
-                self._set_video_controls_visible(True)
+                if self._video_active:
+                    self._set_video_controls_visible(True)
                 Clock.schedule_once(self._align_video_to_thumb, 0.15)
             except Exception:
                 pass
@@ -1713,10 +1734,11 @@ class AudioPlayerScreen(Screen):
         # Reuse the same guarded launch path as a newly prepared track.
         self._launch_video_after_audio_start(self._load_gen)
         if self._is_screen_active() and self._last_video_url:
-            Clock.schedule_once(
-                lambda _dt: self._set_video_controls_visible(True)
-                if self._is_screen_active() else None, 0.16,
-            )
+            if self._video_active:
+                Clock.schedule_once(
+                    lambda _dt: self._set_video_controls_visible(True)
+                    if self._is_screen_active() and self._video_active else None, 0.16,
+                )
             Clock.schedule_once(self._align_video_to_thumb, 0.21)
         if _current_video_url_of(self):
             self._ensure_related_current_v4(force=False)
@@ -2041,15 +2063,14 @@ class AudioPlayerScreen(Screen):
         self._set_video_controls_visible(True)
 
     def _sync_cover_timeline(self):
-        """Keep the audio timeline usable even when no native video exists."""
-        bar = self.ids.get("progress_bar")
-        if bar is None:
+        """Show all cover controls together; native video has its own overlay."""
+        layer = self.ids.get("cover_controls_layer")
+        if layer is None:
             return
         show = bool(self._last_video_url and not self._video_active
                     and self._video_controls_visible)
-        bar.height = dp(36) if show else 0
-        bar.opacity = 1 if show else 0
-        bar.disabled = not show
+        layer.opacity = 1 if show else 0
+        layer.disabled = not show
 
     def _set_video_controls_visible(self, visible: bool, auto_hide: bool = True):
         self._video_controls_visible = bool(visible)
@@ -2083,18 +2104,14 @@ class AudioPlayerScreen(Screen):
 
     def video_toggle_play(self):
         self.toggle_play_pause()
+        self._set_video_controls_visible(True)
 
     def video_seek(self, delta_sec: int):
+        # Share the bounded seek path with the slider and MediaSession.
         try:
-            pos = ma.android_player.getCurrentPosition() if ma.android_player else 0
-        except Exception:
-            pos = 0
-        target = max(0, int(pos + (delta_sec * 1000)))
-        try:
-            ma._mp_seek_to(target)
-            self._resume_pos_ms = target
-            if self._video_player and self._video_enabled:
-                self._video_player.seek_to(target)
+            if ma.android_player and ma._is_prepared():
+                pos = int(ma.android_player.getCurrentPosition() or 0)
+                self.seek(pos / 1000.0 + delta_sec)
         except Exception:
             pass
         self._set_video_controls_visible(True)
@@ -6290,7 +6307,7 @@ class AudioPlayerScreen(Screen):
         self._queue_metadata_layout(0.025)
         _player_likes_ensure_and_tune(self)
         _player_likes_reset_on_change(self)
-        self._set_video_controls_visible(True)
+        self._set_video_controls_visible(False, auto_hide=False)
         Clock.schedule_once(lambda dt: self._sync_ui_loaded(), 0)
 
     def _sync_thumb_now(self):

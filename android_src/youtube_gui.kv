@@ -395,94 +395,97 @@
                         VideoTapArea:
                             on_release: root.toggle_video_controls()
         
-                        BoxLayout:
-                            id: progress_bar
-                            orientation: 'horizontal'
-                            size_hint: 0.97, None
-                            height: 0
-                            pos_hint: {'center_x': 0.5, 'y': 0.025}
-                            spacing: 0
-                            padding: 0, 0
+                        CoverControlsLayer:
+                            id: cover_controls_layer
+                            size_hint: 1, 1
+                            pos_hint: {'x': 0, 'y': 0}
                             opacity: 0
                             disabled: True
+
+                            BoxLayout:
+                                id: progress_bar
+                                orientation: 'horizontal'
+                                size_hint: 0.97, None
+                                height: dp(36)
+                                pos_hint: {'center_x': 0.5, 'y': 0.025}
+                                spacing: 0
+                                padding: 0, 0
         
-                            canvas.before:
-                                Color:
-                                    rgba: 0, 0, 0, 0.6
-                                RoundedRectangle:
-                                    pos: self.pos
-                                    size: self.size
-                                    radius: [dp(14), dp(14), dp(14), dp(14)]
+                                canvas.before:
+                                    Color:
+                                        rgba: 0, 0, 0, 0.6
+                                    RoundedRectangle:
+                                        pos: self.pos
+                                        size: self.size
+                                        radius: [dp(14), dp(14), dp(14), dp(14)]
         
-                            Label:
-                                id: current_time_label
-                                text: '0:00'
-                                size_hint_x: None
-                                width: dp(50)
-                                font_size: '14sp'
-                                color: 1, 1, 1, 1
+                                Label:
+                                    id: current_time_label
+                                    text: '0:00'
+                                    size_hint_x: None
+                                    width: dp(50)
+                                    font_size: '14sp'
+                                    color: 1, 1, 1, 1
         
-                            ProgressSlider:
-                                id: progress_slider
-                                min: 0
-                                max: 1
-                                value: 0
-                                on_touch_up: if not self.disabled and (args[1].grab_current is self or self.collide_point(*args[1].pos)): root.seek(self.value)
+                                ProgressSlider:
+                                    id: progress_slider
+                                    min: 0
+                                    max: 1
+                                    value: 0
+                                    on_touch_up: if not self.disabled and (args[1].grab_current is self or self.collide_point(*args[1].pos)): root.seek(self.value)
         
-                            Label:
-                                id: total_time_label
-                                text: '0:00'
-                                size_hint_x: None
-                                width: dp(50)
-                                font_size: '14sp'
-                                color: 1, 1, 1, 1
+                                Label:
+                                    id: total_time_label
+                                    text: '0:00'
+                                    size_hint_x: None
+                                    width: dp(50)
+                                    font_size: '14sp'
+                                    color: 1, 1, 1, 1
         
-                        BoxLayout:
-                            id: video_controls
-                            orientation: 'horizontal'
-                            size_hint: None, None
-                            height: dp(58)
-                            width: dp(260)
-                            pos_hint: {'center_x': 0.5, 'center_y': 0.68}
-                            spacing: dp(28)
-                            padding: dp(30), dp(3)
-                            opacity: 0
-                            disabled: True
-                            canvas.before:
-                                Color:
-                                    rgba: 0, 0, 0, 0.45
-                                RoundedRectangle:
-                                    pos: self.pos
-                                    size: self.size
-                                    radius: [dp(24), dp(24), dp(24), dp(24)]
-        
-                            MDIconButton:
-                                icon: "rewind-10"
-                                theme_text_color: "Custom"
-                                text_color: 1, 1, 1, 1
-                                user_font_size: "24sp"
+                            BoxLayout:
+                                id: video_controls
+                                orientation: 'horizontal'
                                 size_hint: None, None
-                                size: dp(44), dp(44)
-                                on_press: root.video_seek(-10)
+                                height: dp(58)
+                                width: dp(220)
+                                pos_hint: {'center_x': 0.5, 'center_y': 0.5}
+                                spacing: dp(20)
+                                padding: dp(20), dp(3)
+                                canvas.before:
+                                    Color:
+                                        rgba: 0, 0, 0, 0.45
+                                    RoundedRectangle:
+                                        pos: self.pos
+                                        size: self.size
+                                        radius: [dp(24), dp(24), dp(24), dp(24)]
         
-                            MDIconButton:
-                                id: video_play_btn
-                                icon: "play"
-                                theme_text_color: "Custom"
-                                text_color: 1, 1, 1, 1
-                                user_font_size: "28sp"
-                                size_hint: None, None
-                                size: dp(52), dp(52)
-                                on_press: root.video_toggle_play()
+                                MDIconButton:
+                                    icon: "rewind-10"
+                                    theme_text_color: "Custom"
+                                    text_color: 1, 1, 1, 1
+                                    user_font_size: "24sp"
+                                    size_hint: None, None
+                                    size: dp(44), dp(44)
+                                    on_press: root.video_seek(-10)
         
-                            MDIconButton:
-                                icon: "fast-forward-10"
-                                theme_text_color: "Custom"
-                                text_color: 1, 1, 1, 1
-                                user_font_size: "24sp"
-                                size_hint: None, None
-                                size: dp(44), dp(44)
-                                on_press: root.video_seek(10)
+                                MDIconButton:
+                                    id: video_play_btn
+                                    icon: "play"
+                                    theme_text_color: "Custom"
+                                    text_color: 1, 1, 1, 1
+                                    user_font_size: "28sp"
+                                    size_hint: None, None
+                                    size: dp(52), dp(52)
+                                    on_press: root.video_toggle_play()
+        
+                                MDIconButton:
+                                    icon: "fast-forward-10"
+                                    theme_text_color: "Custom"
+                                    text_color: 1, 1, 1, 1
+                                    user_font_size: "24sp"
+                                    size_hint: None, None
+                                    size: dp(44), dp(44)
+                                    on_press: root.video_seek(10)
 
                 MDBoxLayout:
                     orientation: 'vertical'

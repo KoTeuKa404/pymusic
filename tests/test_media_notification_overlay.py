@@ -174,27 +174,85 @@ class NativeLayerAndNotificationTests(unittest.TestCase):
         self.assertEqual(calls, ["prefetch"])
 
     def test_cover_timeline_does_not_depend_on_video_surface(self):
-        bar = SimpleNamespace(height=0, opacity=0, disabled=True)
-        owner = SimpleNamespace(ids={"progress_bar": bar}, _last_video_url="track",
+        layer = SimpleNamespace(opacity=0, disabled=True)
+        owner = SimpleNamespace(ids={"cover_controls_layer": layer}, _last_video_url="track",
                                 _video_active=False, _video_controls_visible=True)
-        sync = isolate("audio_screen.py", "_sync_cover_timeline", {"dp": lambda n: n})
+        sync = isolate("audio_screen.py", "_sync_cover_timeline", {})
         sync(owner)
-        self.assertEqual((bar.height, bar.opacity, bar.disabled), (36, 1, False))
+        self.assertEqual((layer.opacity, layer.disabled), (1, False))
         owner._video_active = True
         sync(owner)
-        self.assertEqual((bar.height, bar.opacity, bar.disabled), (0, 0, True))
+        self.assertEqual((layer.opacity, layer.disabled), (0, True))
         owner._video_active = False
         sync(owner)
-        self.assertFalse(bar.disabled)
+        self.assertFalse(layer.disabled)
         owner._video_controls_visible = False
         sync(owner)
-        self.assertEqual((bar.height, bar.opacity, bar.disabled), (0, 0, True))
+        self.assertEqual((layer.opacity, layer.disabled), (0, True))
         owner._video_controls_visible = True
         sync(owner)
-        self.assertFalse(bar.disabled)
+        self.assertFalse(layer.disabled)
         owner._last_video_url = None
         sync(owner)
-        self.assertTrue(bar.disabled)
+        self.assertTrue(layer.disabled)
+
+    def test_cover_overlay_passes_hidden_touches_and_groups_controls(self):
+        calls = []
+        class Base:
+            def on_touch_down(self, touch):
+                calls.append("down")
+                return True
+            def on_touch_move(self, touch):
+                calls.append("move")
+                return True
+            def on_touch_up(self, touch):
+                calls.append("up")
+                return True
+        tree = ast.parse((ANDROID / "audio_screen.py").read_text(encoding="utf-8"))
+        cls = next(n for n in tree.body if isinstance(n, ast.ClassDef)
+                   and n.name == "CoverControlsLayer")
+        scope = {"FloatLayout": Base}
+        exec(compile(ast.fix_missing_locations(ast.Module(body=[cls], type_ignores=[])),
+                     "audio_screen.py", "exec"), scope)
+        overlay = scope["CoverControlsLayer"]()
+        overlay.disabled = True
+        for event in ("on_touch_down", "on_touch_move", "on_touch_up"):
+            self.assertFalse(getattr(overlay, event)(object()))
+        self.assertEqual(calls, [])
+        overlay.disabled = False
+        for event in ("on_touch_down", "on_touch_move", "on_touch_up"):
+            self.assertTrue(getattr(overlay, event)(object()))
+        self.assertEqual(calls, ["down", "move", "up"])
+        kv = (ANDROID / "youtube_gui.kv").read_text(encoding="utf-8")
+        block = kv.split("                        CoverControlsLayer:", 1)[1].split(
+            "\n                MDBoxLayout:", 1)[0]
+        self.assertIn("id: cover_controls_layer", block)
+        self.assertIn("id: progress_bar", block)
+        self.assertIn("id: video_controls", block)
+        self.assertIn("root.video_toggle_play()", block)
+        self.assertIn("root.video_seek(-10)", block)
+        self.assertIn("root.video_seek(10)", block)
+        self.assertEqual(block.count("disabled: True"), 1)
+        self.assertEqual(block.count("opacity: 0"), 1)
+
+    def test_cover_control_buttons_refresh_hide_timer_and_share_seek(self):
+        calls = []
+        owner = SimpleNamespace(
+            toggle_play_pause=lambda: calls.append("toggle"),
+            _set_video_controls_visible=lambda value: calls.append(("visible", value)),
+            seek=lambda value: calls.append(("seek", value)),
+        )
+        play = isolate("audio_screen.py", "video_toggle_play", {})
+        seek = isolate("audio_screen.py", "video_seek", {
+            "ma": SimpleNamespace(android_player=SimpleNamespace(
+                getCurrentPosition=lambda: 35000), _is_prepared=lambda: True),
+        })
+        play(owner)
+        seek(owner, -10)
+        seek(owner, 10)
+        self.assertEqual(calls, ["toggle", ("visible", True),
+                                ("seek", 25.0), ("visible", True),
+                                ("seek", 45.0), ("visible", True)])
 
     def test_video_launch_allows_local_audio_with_network_and_cancels_stale_work(self):
         jobs, launches = [], []
