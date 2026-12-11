@@ -2016,12 +2016,18 @@ class AudioPlayerScreen(Screen):
         self._set_video_controls_visible(not self._video_controls_visible)
 
     def _native_video_tap(self, zone="center"):
-        """Handle SurfaceView ACTION_DOWN with no Python Clock playback delay.
-
-        Java transport owns the three actual ImageButtons. This fallback
-        handles taps on the video picture itself and defers only UI updates.
-        """
+        """Handle completed picture gestures; Java buttons remain immediate."""
         try:
+            if zone in ("swipe_left", "swipe_right"):
+                # The SurfaceView already classified this as a video gesture.
+                # Do not reinterpret it as Android Back or a playback tap.
+                def open_youtube(_dt):
+                    app = App.get_running_app()
+                    root = getattr(app, "root", None)
+                    if root is not None and root.sm.current == "audio":
+                        root.set_screen("web")
+                Clock.schedule_once(open_youtube, 0)
+                return
             if not self._video_controls_visible:
                 Clock.schedule_once(lambda _dt: self._set_video_controls_visible(True), 0)
                 return

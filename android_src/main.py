@@ -1197,8 +1197,19 @@ class RootLayout(MDBoxLayout):
             self.sm.current = "search"
 
     def _switch_relative(self, delta: int) -> bool:
-        """Switch between YouTube (left) and PyMusic (right), without wrapping."""
+        """Route horizontal gestures separately from Android Back."""
         current = self.sm.current
+        if current == "audio":
+            player = self.sm.get_screen("audio")
+            active = bool(getattr(player, "_video_active", False))
+            if delta not in (-1, 1):
+                return False
+            # Either horizontal swipe on a playing video returns to YouTube.
+            # On artwork, retain the right-swipe shortcut to recent history.
+            if delta == 1 and not active:
+                return False
+            self.set_screen("web" if active else "search")
+            return self.sm.current != "audio"
         # Web Search is a distinct local history screen. Swiping left
         # opens the actual YouTube browser instead of the audio player.
         if current == "search":
@@ -1213,15 +1224,8 @@ class RootLayout(MDBoxLayout):
         index = self._swipe_order.index(current) + int(delta)
         if index < 0 or index >= len(self._swipe_order):
             return False
-        destination = self._swipe_order[index]
-        if current == "audio" and destination == "web":
-            player = self.sm.get_screen("audio")
-            if not bool(getattr(player, "_video_active", False)):
-                # The artwork/audio-only page returns to the native local
-                # search and recent history, not the online YouTube feed.
-                destination = "search"
-        self.set_screen(destination)
-        return True
+        self.set_screen(self._swipe_order[index])
+        return self.sm.current != current
 
     def _on_player_back_key(self, window, key, *args):
         # SDL/Kivy maps Android Back to Escape. Java also routes native Back
@@ -1236,17 +1240,32 @@ class RootLayout(MDBoxLayout):
         if self.sm.current not in ("web", "shorts") and self.collide_point(*touch.pos):
             edge = dp(80)
             if touch.x <= self.x + edge or touch.x >= self.right - edge:
-                touch.ud["pymusic_edge_swipe"] = (
-                    touch.x, touch.y, time.monotonic()
-                )
+                screen = self.sm.current
+                slider_touch = False
+                if screen == "audio":
+                    player = self.sm.get_screen("audio")
+                    slider = player.ids.get("progress_slider")
+                    slider_touch = bool(
+                        getattr(player, "_is_scrubbing", False)
+                        or (slider is not None and not slider.disabled
+                            and slider.collide_point(*touch.pos))
+                    )
+                if not slider_touch:
+                    touch.ud["pymusic_edge_swipe"] = (
+                        touch.x, touch.y, time.monotonic(), screen
+                    )
         return super().on_touch_down(touch)
 
     def on_touch_up(self, touch):
         origin = touch.ud.pop("pymusic_edge_swipe", None)
+        scrubbing = bool(self.sm.current == "audio" and
+                         getattr(self.sm.get_screen("audio"), "_is_scrubbing", False))
         handled = super().on_touch_up(touch)
-        if not origin or self.sm.current in ("web", "shorts"):
+        if not origin or scrubbing or self.sm.current in ("web", "shorts"):
             return handled
-        x, y, started = origin
+        x, y, started, screen = origin
+        if screen != self.sm.current:
+            return handled
         dx, dy = touch.x - x, touch.y - y
         if not (0.06 < time.monotonic() - started < 0.95):
             return handled

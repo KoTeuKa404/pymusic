@@ -5,6 +5,7 @@ from android.runnable import run_on_ui_thread
 
 from kivy.clock import Clock
 from collections import deque
+import time
 
 import ytdlp_helpers as ydlh
 from chapter_timeline import chapter_title
@@ -90,6 +91,7 @@ class AndroidVideoPlayer:
         self._video_size_listener = None
         self._error_listener = None
         self._tap_listener = None
+        self._button_tap_listener = None
         self._tap_callback = None
         self._frame_bounds: tuple[int, int, int, int] | None = None
         self._video_size: tuple[int, int] | None = None
@@ -160,44 +162,83 @@ class AndroidVideoPlayer:
             except Exception:
                 return True
 
+    @staticmethod
+    def _classify_surface_gesture(dx, dy, elapsed, density):
+        density = max(0.1, float(density))
+        if (0.05 <= elapsed < 0.95 and abs(dx) >= 80 * density
+                and abs(dx) > abs(dy) * 1.8):
+            return "swipe_left" if dx < 0 else "swipe_right"
+        if elapsed < 0.65 and max(abs(dx), abs(dy)) <= 14 * density:
+            return "tap"
+        return None
+
     class _OnTouchListener(PythonJavaClass):
         __javainterfaces__ = ['android/view/View$OnTouchListener']
         __javacontext__ = 'app'
 
-        def __init__(self, owner):
+        def __init__(self, owner, surface=True):
             super().__init__()
             self._owner = owner
+            self._surface = surface
+            self._down = None
+            self._moved = False
 
         @java_method('(Landroid/view/View;Landroid/view/MotionEvent;)Z')
         def onTouch(self, view, event):
             try:
-                # Fire directly on ACTION_DOWN for responsive video taps.
-                # ACTION_UP/CANCEL are consumed but never duplicate transport.
                 action = int(event.getAction()) & 0xFF
-                if action != 0:
-                    return True
+                if not self._surface:
+                    # Preserve immediate fallback transport for the actual
+                    # buttons; only picture gestures need tap disambiguation.
+                    if action != 0:
+                        return True
+                    x = float(event.getRawX())
+                else:
+                    x = float(event.getRawX())
+                    y = float(event.getRawY())
+                    density = float(view.getResources().getDisplayMetrics().density)
+                    if action == 0:
+                        self._down = (x, y, time.monotonic())
+                        self._moved = False
+                        return True
+                    if action in (3, 5, 6) or int(event.getPointerCount()) != 1:
+                        self._down = None
+                        return True
+                    if self._down is None:
+                        return True
+                    down_x, down_y, started = self._down
+                    if action == 2:
+                        if max(abs(x-down_x), abs(y-down_y)) > 14 * density:
+                            self._moved = True
+                        return True
+                    if action != 1:
+                        return True
+                    self._down = None
+                    gesture = self._owner._classify_surface_gesture(
+                        x-down_x, y-down_y, time.monotonic()-started, density)
+                    cb = getattr(self._owner, "_tap_callback", None)
+                    if gesture in ("swipe_left", "swipe_right"):
+                        if callable(cb):
+                            cb(gesture)
+                        return True
+                    if gesture != "tap" or self._moved:
+                        return True
+                    x = down_x
                 frame = getattr(self._owner, "_frame_bounds", None)
                 if frame:
                     left, _top, frame_w, _frame_h = frame
                     width = float(frame_w or view.getWidth() or 1)
-                    try:
-                        x = float(event.getRawX()) - float(left)
-                    except Exception:
-                        x = float(event.getX() or 0)
+                    x -= float(left)
                 else:
                     width = float(view.getWidth() or 1)
                     x = float(event.getX() or 0)
-                if x < width / 3.0:
-                    zone = "left"
-                elif x > (width * 2.0) / 3.0:
-                    zone = "right"
-                else:
-                    zone = "center"
+                zone = "left" if x < width / 3.0 else (
+                    "right" if x > width * 2.0 / 3.0 else "center")
                 cb = getattr(self._owner, "_tap_callback", None)
                 if callable(cb):
                     cb(zone)
             except Exception:
-                pass
+                self._down = None
             return True
 
     class _OnSeekBarChangeListener(PythonJavaClass):
@@ -312,12 +353,12 @@ class AndroidVideoPlayer:
                     if button is not None:
                         bridge.bindTransportButton(button, (-1, 0, 1)[index])
             else:
-                if self._tap_listener is None:
-                    self._tap_listener = self._OnTouchListener(self)
+                if self._button_tap_listener is None:
+                    self._button_tap_listener = self._OnTouchListener(self, surface=False)
                 for button in controls[:3]:
                     if button is not None:
                         button.setClickable(True)
-                        button.setOnTouchListener(self._tap_listener)
+                        button.setOnTouchListener(self._button_tap_listener)
             for frame in [self.controls_overlay, *controls[3:]]:
                 if frame is not None:
                     frame.setOnTouchListener(None)
