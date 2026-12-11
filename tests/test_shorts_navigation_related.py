@@ -187,8 +187,9 @@ class ShortsAndNavigationTests(unittest.TestCase):
                          and target.attr == "_swipe_order" for target in node.targets))
         swipe_order = ast.literal_eval(order.value)
         self.assertEqual(swipe_order, ("web", "audio"))
+        player = SimpleNamespace(_video_active=True)
         holder = SimpleNamespace(
-            sm=SimpleNamespace(current="web"),
+            sm=SimpleNamespace(current="web", get_screen=lambda name: player),
             _swipe_order=swipe_order,
         )
         transitions = []
@@ -221,6 +222,85 @@ class ShortsAndNavigationTests(unittest.TestCase):
         holder.sm.current = "unknown"
         self.assertFalse(switch(holder, 1))
         self.assertEqual(holder.sm.current, "unknown")
+
+        # An audio-only/thumbnail screen always opens local Web Search.
+        player._video_active = False
+        holder.sm.current = "audio"
+        self.assertTrue(switch(holder, -1))
+        self.assertEqual(holder.sm.current, "search")
+        self.assertFalse(switch(holder, -1))
+        self.assertTrue(switch(holder, 1))
+        self.assertEqual(holder.sm.current, "audio")
+        self.assertTrue(switch(holder, -1))
+        self.assertEqual(holder.sm.current, "search")
+
+    def test_android_back_from_player_routes_to_search(self):
+        calls = []
+        holder = SimpleNamespace(sm=SimpleNamespace(current="audio"))
+        def set_screen(name):
+            calls.append(name)
+            holder.sm.current = name
+        holder.set_screen = set_screen
+        back = isolate("main.py", "_on_player_back_key", {})
+        self.assertTrue(back(holder, None, 27))
+        self.assertEqual(calls, ["search"])
+        self.assertFalse(back(holder, None, 27))
+        holder.sm.current = "audio"
+        self.assertFalse(back(holder, None, 85))
+        self.assertEqual(holder.sm.current, "audio")
+        self.assertTrue(back(holder, None, 1073742094))
+        self.assertEqual(calls, ["search", "search"])
+        java = (JAVA.parent / "MediaKeyActivity.java").read_text(encoding="utf-8")
+        self.assertIn('i.putExtra("mode", "search")', java)
+        self.assertIn("keyCode == KeyEvent.KEYCODE_BACK", java)
+        self.assertIn("public void onBackPressed()", java)
+
+    def test_web_search_entry_resets_recent_list_and_rejects_late_search(self):
+        calls = []
+        owner = SimpleNamespace(
+            _search_generation=4, _search_query="old query",
+            _continuation="old-token", _ytcfg={"old": True}, _loading_more=True,
+            ids=SimpleNamespace(
+                search_input=SimpleNamespace(text="old query", focus=True),
+                search_history_box=SimpleNamespace(clear_widgets=lambda: None),
+                results_scroll=SimpleNamespace(scroll_y=0.0)),
+            show_recent_videos=lambda: calls.append("recent"),
+            _append_results_on_ui=lambda *args: calls.append("stale"),
+            _show_results_on_ui=lambda *args: calls.append("stale"),
+        )
+        module = ast.parse((ANDROID / "main.py").read_text(encoding="utf-8"))
+        cls = next(n for n in module.body if isinstance(n, ast.ClassDef)
+                   and n.name == "YoutubeSearchScreen")
+        enter = next(n for n in cls.body if isinstance(n, ast.FunctionDef)
+                     and n.name == "on_pre_enter")
+        scope = {}
+        exec(compile(ast.fix_missing_locations(ast.Module(body=[enter], type_ignores=[])),
+                     "main.py", "exec"), scope)
+        scope["on_pre_enter"](owner)
+        self.assertEqual(owner._search_generation, 5)
+        self.assertEqual(owner._search_query, "")
+        self.assertIsNone(owner._continuation)
+        self.assertFalse(owner._loading_more)
+        self.assertEqual(owner.ids.results_scroll.scroll_y, 1.0)
+        self.assertEqual(owner.ids.search_input.text, "")
+        pending = []
+        more = isolate("main.py", "_fetch_more_thread", {
+            "fetch_youtube_continuation": lambda *args: ([], [], None),
+            "Clock": SimpleNamespace(schedule_once=lambda fn, dt: pending.append(fn)),
+        })
+        more(owner, 4, "old-token", {})
+        pending[0](0)
+        self.assertEqual(calls, ["recent"])
+        from urllib.parse import urlparse
+        fetch = isolate("main.py", "_fetch_results_thread", {
+            "urlparse": urlparse, "re": re,
+            "_pymusic_mix_video_url": lambda query: None,
+            "fetch_youtube_results": lambda query: ([], [], None, {}),
+            "Clock": SimpleNamespace(schedule_once=lambda fn, dt: pending.append(fn)),
+        })
+        fetch(owner, "old query", 4)
+        pending[-1](0)
+        self.assertEqual(calls, ["recent"])
 
     def test_pasted_shorts_link_is_routed_before_audio_extraction(self):
         import re
