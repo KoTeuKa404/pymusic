@@ -69,62 +69,204 @@ def _read_tail(path: str, limit: int) -> str:
         return handle.read(limit).decode("utf-8", "replace")
 
 
+# Only these fixed event shapes may be taken from a session log. In
+# particular, never copy video titles, queries, URLs or arbitrary print output.
+_EVENT_PATTERNS = tuple(re.compile(pattern) for pattern in (
+    r"\[LIFECYCLE\] PyMusic (?:on_start|on_pause|on_resume|clean on_stop)",
+    r"\[PLAYER-NAV\] (?:audio|web|search|shorts) -> (?:audio|web|search|shorts) explicit=(?:True|False)",
+    r"\[AUDIO\] MediaPlayer error: what=-?\d{1,10}, extra=-?\d{1,10}",
+    r"\[VIDEO\] MediaPlayer error what=-?\d{1,10} extra=-?\d{1,10}",
+    r"\[LATENCY\] (?:native prepared|audio start queued|audio URL ready) after \d{1,6}\.\d{1,3}s",
+    r"\[AUDIO\] native buffering (?:started|completed)",
+    r"\[AUDIO\] stalled \d{1,6}s; recover at \d{1,12} ms",
+    r"\[AUDIO\] (?:Unknown error, recovering audio source|too many stream errors, skip/stop track|network unavailable during extract|too many extract failures, stopping playlist)",
+    r"\[VIDEO\] native surface attached gen=\d{1,10} retries=\d{1,6}",
+    r"\[VIDEO\] (?:paused|resumed|AndroidVideoPlayer created)",
+    r"\[BG-NEXT\] (?:prefetch failed|advance failed):",
+))
+_EXIT_REASONS = {2, 3, 4, 5, 6, 7, 9}
+_NATIVE_FAULT = re.compile(
+    r"Fatal Python error|Current thread|Traceback|SIGABRT|SIGSEGV|JNI DETECTED", re.I
+)
+_EXIT_NAME = re.compile(r"android_exit_(\d{10,14})_(\d+)\.log$")
+_SESSION_NAME = re.compile(r"session_\d{8}_\d{6}_(\d+)\.log(?:\.1)?$")
+
+
+def _report_pid(name, body):
+    match = re.search(r"\bpid=(\d{1,10})\b", body[:1200])
+    if match:
+        return int(match.group(1))
+    match = re.search(r"_(\d+)\.log$", name)
+    return int(match.group(1)) if match else None
+
+
+def _diagnostic_events(body):
+    events = []
+    for line in body.splitlines():
+        # Keep only a known, bounded match, not the rest of the source line.
+        for pattern in _EVENT_PATTERNS:
+            match = pattern.search(line)
+            if match:
+                stamp = re.match(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d(?:\.\d{1,3})?", line)
+                event = (stamp.group(0) + " " if stamp else "") + match.group(0)
+                if not events or events[-1] != event:
+                    events.append(event)
+                break
+    return "\n".join(events[-30:])
+
+
+def _anr_frames(directory, name):
+    # Android native tombstones are binary protobuf, NOT text. Only parse
+    # ANR text and only Java stack frame identifiers, never the raw trace.
+    match = _EXIT_NAME.fullmatch(name)
+    if not match:
+        return ""
+    path = os.path.join(directory, "android_trace_" + match.group(1)
+                        + "_" + match.group(2) + ".bin")
+    try:
+        if os.path.islink(path) or not os.path.isfile(path):
+            return ""
+        with open(path, "rb") as handle:
+            body = handle.read(256 * 1024).decode("utf-8", "replace")
+        lines = []
+        for line in body.splitlines():
+            frame = re.fullmatch(
+                r"\s*at ([A-Za-z0-9_.$<>]+\([^()\r\n]{1,120}\))\s*", line)
+            if frame:
+                # Java method names and ordinary source locations only.
+                value = frame.group(1)
+                if re.fullmatch(r"[A-Za-z0-9_.$<>]+\((?:[A-Za-z0-9_.$-]+:\d+|Native method|Native Method|Unknown Source)\)", value):
+                    lines.append("at " + value)
+                    if len(lines) >= 20:
+                        break
+        return "\n".join(lines)
+    except OSError:
+        return ""
+
+
 def make_report(log_directory: str) -> dict:
-    """Read only diagnostic files from the app's own trusted directory."""
-    names = []
+    """Recover the latest failure, including OS exits missed by Python.
+
+    The current startup is never substituted for the crashed process.
+    Session context is a fixed-shape allowlist, not a raw session upload.
+    """
+    now = time.time()
+    candidates, sessions = [], []
     try:
         for entry in os.scandir(log_directory):
             if not entry.is_file(follow_symlinks=False):
                 continue
-            if not entry.name.startswith(("crash_python_", "native_fatal_")):
+            name = entry.name
+            mtime = entry.stat(follow_symlinks=False).st_mtime
+            if not 0 <= now - mtime <= 14 * 86400:
                 continue
-            if not entry.name.endswith(".log"):
+            if _SESSION_NAME.fullmatch(name):
+                sessions.append((mtime, name, entry.path))
                 continue
-            # A native faulthandler file is created at every clean start. It
-            # is not a crash unless it contains an actual fault/trace.
-            if time.time() - entry.stat(follow_symlinks=False).st_mtime > 14 * 86400:
+            if not (name == "startup_crashes.log" or
+                    (name.startswith(("crash_python_", "native_fatal_", "java_crash_", "android_exit_"))
+                     and name.endswith(".log"))):
                 continue
-            names.append((entry.stat(follow_symlinks=False).st_mtime, entry.path))
-    except OSError:
-        pass
-    names.sort(reverse=True)
-    selected = []
-    for _mtime, path in names[:4]:
-        try:
-            body = _read_tail(path, 6000)
-            if os.path.basename(path).startswith("native_fatal_"):
-                if not re.search(r"Fatal Python error|Current thread|Traceback|SIGABRT|SIGSEGV|JNI DETECTED", body, re.I):
-                    continue
+            try:
+                body = _read_tail(entry.path, 8000)
+            except OSError:
+                continue
             if not body.strip():
                 continue
-            selected.append(body)
+            when = mtime
+            reason = None
+            if name.startswith("android_exit_"):
+                match = _EXIT_NAME.fullmatch(name)
+                code = re.search(r"(?m)^reason=(\d+)\s+\(", body)
+                if not match or not code:
+                    continue
+                when = int(match.group(1)) / 1000.0
+                if not 0 <= now - when <= 14 * 86400:
+                    continue
+                reason = int(code.group(1))
+                if reason not in _EXIT_REASONS:
+                    continue
+                # Exclude free-form Android descriptions from public reports.
+                body = "\n".join(line for line in body.splitlines()
+                    if re.fullmatch(r"(?:time_ms|pid|reason|importance|pss_kb|rss_kb|status|trace_file)=[A-Za-z0-9_ .()=+-]{1,200}", line)
+                    or line == "=== Android previous process exit ===")
+            elif name.startswith("native_fatal_") and not _NATIVE_FAULT.search(body):
+                continue
+            candidates.append((when, name, _report_pid(name, body), reason, body))
+    except OSError:
+        pass
+    candidates.sort(key=lambda row: row[0], reverse=True)
+    selected = []
+    if candidates:
+        latest = candidates[0]
+        when, name, pid, reason, body = latest
+        # Match evidence for the same process and failure, not the new PID.
+        matching = [row for row in candidates if row is latest or
+                    (pid is not None and row[2] == pid and abs(row[0]-when) <= 180)]
+        # A long native stack must not displace Android's exit reason.
+        matching.sort(key=lambda row: (row[3] is None, -row[0]))
+        for row in matching[:3]:
+            _, filename, _, code, content = row
+            clean = _scrub(content)
+            if code is not None:
+                if code == 6:
+                    frames = _anr_frames(log_directory, filename)
+                    if frames:
+                        clean += "\nANR Java stack frames:\n" + frames
+                selected.append(clean[:3000])
+            else:
+                # Retain both the exception header and the final stack frames.
+                selected.append(clean if len(clean) <= 4500 else
+                                clean[:1800] + "\n[stack shortened]\n" + clean[-2600:])
+        if pid is not None:
+            previous = [row for row in sessions
+                        if int(_SESSION_NAME.fullmatch(row[1]).group(1)) == pid
+                        and when - 86400 <= row[0] <= when + 10]
+            previous.sort(reverse=True)
+            if previous:
+                try:
+                    context = _diagnostic_events(_read_tail(previous[0][2], 65536))
+                    if context:
+                        selected.append("Events before process exit (filtered):\n" + context[-1800:])
+                except OSError:
+                    pass
+        kind = "crash"
+        summary = "Recovered failure from PyMusic Android diagnostics"
+    else:
+        kind = "diagnostic"
+        summary = "Manual diagnostics; crash stack may not be captured"
+        # Preserve existing error-only fallback. Exclude routine boot messages.
+        try:
+            latest = _read_tail(os.path.join(log_directory, "pymusic_diag.txt"), 10000)
+            selected.append("\n".join(
+                line for line in latest.splitlines()
+                if re.search(r"Exception|Traceback|Error|Fatal|JNI|SIGABRT|SIGSEGV", line, re.I)
+            )[-3000:])
         except OSError:
-            continue
-        if len(selected) >= 2:
-            break
-
-    kind = "crash" if selected else "diagnostic"
-    if not selected:
-        # No raw recent browser history, stream URLs or cookies are collected.
-        for fname in ("pymusic_diag.txt",):
+            pass
+        # The prior run can have useful breadcrumbs even if Android retained
+        # no exit record. Never label it as a confirmed crash.
+        sessions.sort(reverse=True)
+        prior = next((row for row in sessions
+                      if int(_SESSION_NAME.fullmatch(row[1]).group(1)) != os.getpid()), None)
+        if prior:
             try:
-                latest = _read_tail(os.path.join(log_directory, fname), 10000)
-                interesting = (
-                    line for line in latest.splitlines()
-                    if re.search(r"\[CRASH\]|Exception|Traceback|Error|Fatal|JNI|SIGABRT", line, re.I)
-                )
-                selected.append("\n".join(interesting)[-6000:])
+                context = _diagnostic_events(_read_tail(prior[2], 65536))
+                if context:
+                    selected.append("Previous session (exit reason unknown):\n" + context[-1800:])
             except OSError:
                 pass
-    details = _scrub("\n\n".join(selected)) or "No crash traceback captured by Android."
-    stamp = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime())
+    # Keep the highest-priority evidence at the beginning, not the new
+    # session tail. UTF-8 byte cap also leaves room for the JSON envelope.
+    details = _scrub("\n\n".join(selected)[:_MAX_DIAGNOSTIC_CHARS])
+    details = details.encode("utf-8")[:10000].decode("utf-8", "ignore")
+    details = details or "No crash traceback captured by Android."
     return {
         "kind": kind,
         "title": "PyMusic crash" if kind == "crash" else "PyMusic diagnostic",
-        "summary": ("Crash report from the PyMusic Android app" if kind == "crash"
-                    else "Manual diagnostics; crash stack may not be captured"),
+        "summary": summary,
         "details": details,
-        "created_at": stamp,
+        "created_at": time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(when if candidates else now)),
         "schema": 1,
     }
 
@@ -211,6 +353,14 @@ def _open_url(url: str) -> None:
         webbrowser.open(url)
 
 
+def _clipboard_report(report):
+    return ("## " + report["summary"] + "\n\n"
+            + "Time: " + report["created_at"] + "\n\n"
+            + chr(96) * 3 + "text\n"
+            + report["details"].replace(chr(96) * 3, "[FENCE]")
+            + "\n" + chr(96) * 3)
+
+
 def send_crash_report() -> None:
     """Tap to submit an anonymized, public GitHub Issue through the gateway.
 
@@ -252,16 +402,14 @@ def send_crash_report() -> None:
                     public_issue = _send_to_gateway(report)
                 except Exception as exc:
                     print("[CRASH-REPORT] upload failed:", type(exc).__name__)
-                    on_ui("", "Не вдалося надіслати репорт. Перевір з'єднання.")
+                    # The evidence is already saved on disk. Also copy the
+                    # sanitized report for offline sharing instead of losing it.
+                    on_ui("", "Не вдалося надіслати. Звіт скопійовано.",
+                          _clipboard_report(report))
                     return
                 on_ui(public_issue, "Звіт надіслано на GitHub")
             else:
-                sanitized_body = (
-                    "## " + report["summary"] + "\n\n"
-                    + "Time: " + report["created_at"] + "\n\n"
-                    + chr(96) * 3 + "text\n"
-                    + report["details"] + "\n" + chr(96) * 3
-                )
+                sanitized_body = _clipboard_report(report)
                 on_ui(
                     ISSUE_NEW_PAGE,
                     "Лог скопійовано. Встав його у GitHub Issue.",
