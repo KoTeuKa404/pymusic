@@ -147,6 +147,10 @@ public class MediaKeyActivity extends PythonActivity {
                 return "LOW_MEMORY_KILL";
             case ApplicationExitInfo.REASON_SIGNALED:
                 return "SIGNALLED";
+            case ApplicationExitInfo.REASON_INITIALIZATION_FAILURE:
+                return "INITIALIZATION_FAILURE";
+            case ApplicationExitInfo.REASON_EXCESSIVE_RESOURCE_USAGE:
+                return "EXCESSIVE_RESOURCE_USAGE";
             case ApplicationExitInfo.REASON_USER_REQUESTED:
                 return "USER_REQUESTED";
             case ApplicationExitInfo.REASON_USER_STOPPED:
@@ -179,6 +183,8 @@ public class MediaKeyActivity extends PythonActivity {
                         + "reason=" + reason + " (" + exitReasonLabel(reason) + ")"
                         + " status=" + exit.getStatus() + "\n"
                         + "importance=" + exit.getImportance() + "\n"
+                        + "pss_kb=" + exit.getPss() + "\n"
+                        + "rss_kb=" + exit.getRss() + "\n"
                         + "description=" + exit.getDescription() + "\n";
                 String name = "android_exit_" + timestamp + "_" + exit.getPid() + ".log";
                 persistAndroidReport(this, name, header);
