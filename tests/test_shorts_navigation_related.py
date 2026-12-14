@@ -319,6 +319,53 @@ class ShortsAndNavigationTests(unittest.TestCase):
         self.assertIn("keyCode == KeyEvent.KEYCODE_BACK", java)
         self.assertIn("public void onBackPressed()", java)
 
+    def test_history_button_opens_local_queue_without_playlist_fetch(self):
+        from android_src.recent_utils import history_playlist_tracks, history_playable_index
+        entries = [{"url": "https://youtu.be/AAAAAAAAAAA", "title": "One"},
+                   {"url": "https://youtu.be/BBBBBBBBBBB", "title": "Two"}]
+        calls = []
+        player = SimpleNamespace(_find_cached_audio=lambda url: url.endswith("BBBBBBBBBBB"))
+        owner = SimpleNamespace(
+            manager=SimpleNamespace(get_screen=lambda name: player),
+            _search_generation=4,
+            _open_playlist_on_ui=lambda *args, **kwargs: calls.append((args, kwargs)),
+        )
+        open_history = isolate("main.py", "open_history_playlist", {
+            "load_recent": lambda: entries,
+            "history_playlist_tracks": history_playlist_tracks,
+            "history_playable_index": history_playable_index,
+            "ma": SimpleNamespace(is_network_available=lambda: False),
+        })
+        open_history(owner)
+        self.assertEqual(owner._search_generation, 5)
+        self.assertEqual(len(calls[0][0][0]), 2)
+        self.assertEqual(calls[0][1], {"start_index": 1, "history_playlist": True})
+        calls.clear()
+        entries.clear()
+        open_history(owner)
+        self.assertEqual(calls, [])
+
+    def test_history_next_stays_in_snapshot_and_skips_unavailable_audio(self):
+        from android_src.recent_utils import history_playable_index
+        calls = []
+        playlist = SimpleNamespace(tracks=[{"url": "a"}, {"url": "b"}, {"url": "c"}], index=0)
+        player = SimpleNamespace(
+            playlist=playlist, _history_playlist=True,
+            _find_cached_audio=lambda url: url in ("a", "c"),
+            _play_from_playlist_index=lambda index: calls.append(index),
+        )
+        step = isolate("audio_screen.py", "_history_step", {
+            "history_playable_index": history_playable_index,
+            "ma": SimpleNamespace(is_network_available=lambda: False),
+        })
+        player._history_step = lambda direction: step(player, direction)
+        advance = isolate("audio_screen.py", "_advance_to_next_track_base", {})
+        self.assertTrue(advance(player))
+        self.assertEqual(calls, [2])
+        playlist.index = 2
+        self.assertTrue(advance(player))
+        self.assertEqual(calls, [2, 0])
+
     def test_web_search_entry_resets_recent_list_and_rejects_late_search(self):
         calls = []
         owner = SimpleNamespace(

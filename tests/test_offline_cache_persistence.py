@@ -59,6 +59,39 @@ class RecentHistoryTests(unittest.TestCase):
         self.assertEqual(items[0]["avatar_url"], "https://yt3.ggpht.com/avatar")
         self.assertFalse(os.path.exists(recent_utils.RECENT_PATH + ".tmp"))
 
+    def test_history_playlist_snapshot_deduplicates_and_validates_video_ids(self):
+        entries = [
+            {"url": "https://m.youtube.com/watch?v=AAAAAAAAAAA&list=RDfoo", "title": "Newest"},
+            {"url": "https://youtu.be/AAAAAAAAAAA", "title": "Duplicate"},
+            {"url": "https://youtube.com/shorts/BBBBBBBBBBB", "title": "Second"},
+            {"url": "https://youtube.com.evil.example/watch?v=CCCCCCCCCCC"},
+            {"url": "https://user@youtube.com/watch?v=DDDDDDDDDDD"},
+            {"url": "https://youtube.com/playlist?list=PLfake"},
+            {},
+        ]
+        queue = recent_utils.history_playlist_tracks(entries)
+        self.assertEqual([item["video_id"] for item in queue], ["AAAAAAAAAAA", "BBBBBBBBBBB"])
+        self.assertEqual(queue[0]["title"], "Newest")
+        self.assertEqual(queue[1]["url"], "https://www.youtube.com/watch?v=BBBBBBBBBBB")
+        entries[0]["title"] = "Changed"
+        self.assertEqual(queue[0]["title"], "Newest")
+
+    def test_history_playlist_offline_skips_uncached_without_removing_rows(self):
+        queue = [{"url": str(i)} for i in range(4)]
+        select = recent_utils.history_playable_index
+        calls = []
+        def cached(url):
+            calls.append(url)
+            return url in ("1", "3")
+        self.assertEqual(select(queue, 0, 1, True, cached), 0)
+        self.assertEqual(calls, [])
+        self.assertEqual(select(queue, 0, 1, False, cached), 1)
+        self.assertEqual(select(queue, 2, 1, False, cached), 3)
+        self.assertEqual(select(queue, 0, -1, False, cached), 3)
+        self.assertEqual(select(queue, 4, 1, False, cached), 1)
+        self.assertIsNone(select(queue, 0, 1, False, lambda url: None))
+        self.assertEqual(len(queue), 4)
+
     def test_recent_items_remain_bounded_and_favorites_remain_pinned(self):
         for index in range(recent_utils.MAX_RECENT + 5):
             recent_utils.upsert_recent(f"https://youtube.com/watch?v={index:011d}",
