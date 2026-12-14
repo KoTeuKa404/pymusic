@@ -78,7 +78,7 @@ from kivy.app import App
 import media_android as ma  # <<< ДОДАНО
 ma.install_kivy_exception_logging()
 
-from recent_utils import load_recent, save_recent
+from recent_utils import load_recent, save_recent, history_playlist_tracks, history_playable_index, upsert_recent
 
 # These initialize playback, metadata and current-video recommendations before
 # search_utils loads its dependent layers. The experimental page rewrite is
@@ -358,9 +358,20 @@ class YoutubeSearchScreen(MDScreen):
         grid.clear_widgets()
         recent = load_recent()
         if recent:
-            grid.add_widget(MDLabel(text="Recently Watched", halign="left", font_style="Subtitle1"))
+            header = MDBoxLayout(size_hint_y=None, height=dp(48), spacing=dp(8))
+            header.add_widget(MDLabel(text="Recently Watched", halign="left", font_style="Subtitle1"))
+            count = len(history_playlist_tracks(recent))
+            play_all = MDRaisedButton(text=f"Play all ({count})", disabled=not count)
+            play_all.bind(on_release=self.open_history_playlist)
+            header.add_widget(play_all)
+            grid.add_widget(header)
             for rec in recent:
-                url, title, channel, thumb = rec["url"], rec["title"], rec["channel"], rec["thumb"]
+                url = str(rec.get("url") or "")
+                if not url:
+                    continue
+                title = str(rec.get("title") or "")
+                channel = str(rec.get("channel") or "")
+                thumb = str(rec.get("thumb") or "")
                 cached_art = str(rec.get("art_path") or "")
                 display_thumb = cached_art if os.path.isfile(cached_art) else thumb
                 card = MDCard(orientation="horizontal", size_hint_y=None, height="120dp", padding="8dp")
@@ -372,6 +383,26 @@ class YoutubeSearchScreen(MDScreen):
                 play_btn.bind(on_press=partial(self.play_audio, url, title, channel, "", thumb))
                 box.add_widget(play_btn)
                 card.add_widget(box); grid.add_widget(card)
+
+    def open_history_playlist(self, *_args):
+        # Snapshot the history; subsequent playback must not reorder the queue.
+        tracks = history_playlist_tracks(load_recent())
+        if not tracks:
+            return
+        player = self.manager.get_screen("audio")
+        try:
+            online = ma.is_network_available()
+        except Exception:
+            online = False
+        index = history_playable_index(tracks, 0, 1, online, player._find_cached_audio)
+        if index is None:
+            from kivymd.toast import toast
+            toast("No cached tracks available offline")
+            return
+        self._search_generation += 1
+        self._open_playlist_on_ui(
+            tracks, "Recently Watched", start_index=index, history_playlist=True,
+        )
 
     def perform_search(self, from_chip=False):
         query = self.ids.search_input.text.strip()
@@ -917,14 +948,17 @@ class YoutubeSearchScreen(MDScreen):
             )
         )
 
-    def _open_playlist_on_ui(self, tracks, playlist_title, start_index=0, playlist_url=None, start_playback=True):
+    def _open_playlist_on_ui(self, tracks, playlist_title, start_index=0, playlist_url=None,
+                             start_playback=True, history_playlist=False):
         audio_screen = self.manager.get_screen("audio")
+        options = {"history_playlist": True} if history_playlist else {}
         audio_screen.play_playlist(
             tracks,
             playlist_title,
             start_index=start_index,
             playlist_url=playlist_url,
             start_playback=start_playback,
+            **options,
         )
         try:
             if getattr(audio_screen, "_app_in_background", False):
@@ -960,11 +994,7 @@ class YoutubeSearchScreen(MDScreen):
             pass
 
     def play_audio(self, url, title, channel, duration, thumb="", *args, **kwargs):
-        from recent_utils import load_recent, save_recent
-        recent = load_recent()
-        entry = {"url": url, "title": title, "channel": channel, "thumb": thumb}
-        recent = [r for r in recent if r["url"] != url]
-        recent.insert(0, entry); save_recent(recent)
+        upsert_recent(url, title, channel, thumb)
         screen = self.manager.get_screen("audio")
         screen.play_audio(url, title, channel, duration, thumb=thumb)
         try:

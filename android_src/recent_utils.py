@@ -7,8 +7,10 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import threading
 import time
+from urllib.parse import parse_qs, urlsplit
 
 RECENT_PATH = "recent.json"
 FAVORITES_PATH = "favorites.json"
@@ -46,6 +48,60 @@ def _write_list(path: str, entries: list) -> None:
 def load_recent():
     with _LOCK:
         return _read_list(RECENT_PATH)
+
+
+def history_playlist_tracks(entries):
+    """Independent newest-first queue with one entry per valid YouTube ID."""
+    tracks = []
+    seen = set()
+    for entry in entries or []:
+        if not isinstance(entry, dict):
+            continue
+        try:
+            parsed = urlsplit(str(entry.get("url") or "").strip())
+            host = parsed.hostname or ""
+            if (parsed.scheme not in ("https", "http") or parsed.username
+                    or parsed.password or parsed.port is not None):
+                continue
+            parts = parsed.path.strip("/").split("/")
+            if host == "youtu.be" and len(parts) == 1:
+                vid = parts[0]
+            elif host in ("youtube.com", "www.youtube.com", "m.youtube.com",
+                          "music.youtube.com"):
+                if parsed.path == "/watch":
+                    vid = (parse_qs(parsed.query).get("v") or [""])[0]
+                elif len(parts) == 2 and parts[0] in ("shorts", "live", "embed"):
+                    vid = parts[1]
+                else:
+                    continue
+            else:
+                continue
+            if not re.fullmatch(r"[A-Za-z0-9_-]{11}", vid) or vid in seen:
+                continue
+        except (TypeError, ValueError):
+            continue
+        seen.add(vid)
+        tracks.append({
+            "url": "https://www.youtube.com/watch?v=" + vid,
+            "video_id": vid,
+            "title": str(entry.get("title") or ""),
+            "channel": str(entry.get("channel") or ""),
+            "thumb": str(entry.get("thumb") or ""),
+            "duration": str(entry.get("duration") or ""),
+        })
+    return tracks
+
+
+def history_playable_index(tracks, start, step, online, find_cached_audio):
+    """Keep the full queue; choose a playable item without network I/O."""
+    count = len(tracks)
+    if not count or step not in (-1, 1):
+        return None
+    for offset in range(count):
+        index = (start + step * offset) % count
+        if online or find_cached_audio(tracks[index]["url"]):
+            return index
+    return None
 
 
 def save_recent(recent_list):

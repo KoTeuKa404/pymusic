@@ -45,6 +45,7 @@ _OFFLINE_AUDIO_MAX_TOTAL_BYTES = 768 * 1024 * 1024
 _OFFLINE_AUDIO_MIN_FREE_BYTES = 128 * 1024 * 1024
 from headset_listener import headset_router
 from recent_utils import (
+    history_playable_index,
     load_recent,
     save_recent,
     update_recent_cache,
@@ -2699,6 +2700,7 @@ class AudioPlayerScreen(Screen):
             video_url
             and video_url == self._last_video_url
             and not hard_reset
+            and not (clear_playlist and getattr(self, "_history_playlist", False))
             and ma.android_player
             and ma._is_prepared()
             and (self._playback_desired or self._user_paused)
@@ -2731,6 +2733,7 @@ class AudioPlayerScreen(Screen):
                 pass
         if _clear:
             self._playlist_url = None
+            self._history_playlist = False
         self._last_video_url = video_url
         self._timeline_chapters = []
         Clock.schedule_once(lambda _dt: self._sync_timeline_chapters(), 0)
@@ -2957,6 +2960,7 @@ class AudioPlayerScreen(Screen):
         clear_playlist=True,
         playlist_url=None,
         start_playback=True,
+        history_playlist=False,
     ):
         """
         Старт плейлиста:
@@ -2980,6 +2984,11 @@ class AudioPlayerScreen(Screen):
             _clear = clear_playlist
             _start = start_index
 
+        if _clear:
+            self._history_playlist = bool(history_playlist)
+            self._playlist_url = None
+        if history_playlist:
+            self._playlist_collapsed = False
         self.playlist.set_tracks(
             tracks,
             name=playlist_name,
@@ -3010,6 +3019,7 @@ class AudioPlayerScreen(Screen):
                 current["channel"],
                 current.get("thumb") or "",
                 clear_playlist=False,
+                **({"hard_reset": True} if history_playlist else {}),
             )
 
     # ==================== helpers ====================
@@ -7053,7 +7063,26 @@ class AudioPlayerScreen(Screen):
         return bool(self._advance_to_next_track_base())
 
 
+    def _history_step(self, step):
+        tracks = self.playlist.tracks if self.playlist else []
+        if len(tracks) < 2:
+            return False
+        try:
+            online = ma.is_network_available()
+        except Exception:
+            online = False
+        index = history_playable_index(
+            tracks, self.playlist.index + step, step, online, self._find_cached_audio,
+        )
+        if index is None:
+            return False
+        self._play_from_playlist_index(index)
+        return True
+
     def _advance_to_next_track_base(self) -> bool:
+        if getattr(self, "_history_playlist", False):
+            # Never refresh a previous YouTube Mix or substitute recommendations.
+            return self._history_step(1)
         self._current_ensure_state()
         try:
             playlist = getattr(self, "playlist", None)
@@ -7141,6 +7170,10 @@ class AudioPlayerScreen(Screen):
                 return
             except Exception:
                 pass
+
+        if getattr(self, "_history_playlist", False):
+            self._history_step(-1)
+            return
 
         track = self.playlist.prev()
         if not track:
