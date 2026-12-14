@@ -64,7 +64,7 @@ public final class PlaybackForegroundService extends Service {
     }
 
     private Notification fallbackNotification() {
-        NotificationManager manager = getSystemService(NotificationManager.class);
+        NotificationManager manager = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
         if (Build.VERSION.SDK_INT >= 26 && manager != null
                 && manager.getNotificationChannel(CHANNEL) == null) {
             manager.createNotificationChannel(new NotificationChannel(
