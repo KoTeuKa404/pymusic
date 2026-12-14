@@ -1901,6 +1901,16 @@ class PlaybackRegressionTests(unittest.TestCase):
         self.assertEqual(owner._bg_endguard_fired_gen, 7)
         self.assertEqual(owner._resume_pos_ms, 0)
 
+    def test_native_loop_does_not_trigger_manual_end_or_decoder_replacement(self):
+        player = SimpleNamespace(isPlaying=lambda: True, isLooping=lambda: True)
+        final_position = isolated_definition("audio_screen.py", "_maybe_handle_track_end",
+                                             {"ma": SimpleNamespace(android_player=player)})
+        owner = SimpleNamespace(_load_gen=7, _bg_endguard_fired_gen=-1,
+                                _playback_desired=True, _user_paused=False, repeat=True,
+                                _restart_same=lambda: self.fail("native loop was replaced"))
+        self.assertFalse(final_position(owner, 3000, 3000))
+        self.assertEqual(owner._bg_endguard_fired_gen, -1)
+
     def test_final_position_guard_does_not_skip_playing_audio_early(self):
         advances = []
         final_position = isolated_definition(
