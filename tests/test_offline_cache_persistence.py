@@ -137,15 +137,46 @@ class AudioCacheSchedulingTests(unittest.TestCase):
         exec(compile(ast.fix_missing_locations(ast.Module(body=[method], type_ignores=[])),
                      "audio_screen.py", "exec"), scope)
         owner = SimpleNamespace(
-            _playback_desired=True, _last_video_url="track", _load_gen=7,
+            _playback_desired=True, _user_paused=False, _last_video_url="track", _load_gen=7,
             _resume_pos_ms=5000, _bg_endguard_fired_gen=7,
             _url_cache={"track": {"audio_url": "https://remote"}},
             _try_start_cached_audio=lambda url, gen: calls.append((url, gen)) or True,
         )
         scope["_restart_same"](owner)
-        self.assertEqual(calls, ["reset", ("track", 7)])
+        self.assertEqual(calls, ["reset", ("track", 8)])
+        self.assertEqual(owner._load_gen, 8)
+        self.assertEqual(owner._completion_guard_gen, -1)
         self.assertEqual(owner._resume_pos_ms, 0)
         self.assertEqual(owner._bg_endguard_fired_gen, -1)
+
+    def test_native_repeat_is_local_and_respects_latest_toggle_and_generation(self):
+        tree = ast.parse((ROOT / "audio_screen.py").read_text(encoding="utf-8"))
+        method = next(node for node in ast.walk(tree)
+                      if isinstance(node, ast.FunctionDef) and node.name == "_sync_native_repeat")
+        calls = []
+        player = object()
+        scope = {"ma": SimpleNamespace(android_player=player,
+                  _mp_set_looping=lambda p, provider: calls.append((p, provider)))}
+        exec(compile(ast.fix_missing_locations(ast.Module(body=[method], type_ignores=[])),
+                     "audio_screen.py", "exec"), scope)
+        owner = SimpleNamespace(_load_gen=7, repeat=True, _stream_url="file:///track.webm",
+                                _video_active=False)
+        owner._is_current_gen = lambda gen: gen == owner._load_gen
+        scope["_sync_native_repeat"](owner)
+        self.assertIs(calls[0][0], player)
+        provider = calls[0][1]
+        self.assertTrue(provider())
+        owner.repeat = False
+        self.assertFalse(provider())
+        owner.repeat = True
+        owner._video_active = True
+        self.assertFalse(provider())
+        owner._video_active = False
+        owner._stream_url = "https://remote"
+        self.assertFalse(provider())
+        owner._stream_url = "file:///track.webm"
+        owner._load_gen = 8
+        self.assertFalse(provider())
 
     def test_offline_recovery_switches_remote_stream_to_local_cache(self):
         tree = ast.parse((ROOT / "player_stability_v6.py").read_text(encoding="utf-8"))

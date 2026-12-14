@@ -1284,6 +1284,21 @@ def _mp_create_set_source_and_prepare_async(audio_url, headers, on_prepared, on_
 
 
 @run_on_ui_thread
+def _mp_set_looping(expected_player, enabled_provider):
+    """Apply the latest repeat intent only to the same prepared decoder."""
+    with _mp_state_lock:
+        if expected_player is None or android_player is not expected_player or not _mp_prepared:
+            return
+        try:
+            enabled = bool(enabled_provider())
+            if bool(expected_player.isLooping()) != enabled:
+                expected_player.setLooping(enabled)
+                log(f"[MP] local repeat={enabled}")
+        except Exception as exc:
+            log(f"[MP] setLooping err: {type(exc).__name__}")
+
+
+@run_on_ui_thread
 def _mp_pause():
     global android_player, is_playing
     if android_player and android_player.isPlaying():

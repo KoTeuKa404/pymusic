@@ -2322,6 +2322,19 @@ class AudioPlayerScreen(Screen):
         return self._background_tick_base( dt)
 
 
+    def _sync_native_repeat(self):
+        player = getattr(ma, "android_player", None)
+        gen = self._load_gen
+        if player is None:
+            return
+        # Only local audio is eligible. Online video continues to use the
+        # existing synchronized completion path while its surface is active.
+        ma._mp_set_looping(player, lambda: (
+            self._is_current_gen(gen) and self.repeat
+            and str(getattr(self, "_stream_url", "") or "").startswith("file://")
+            and not bool(getattr(self, "_video_active", False))
+        ))
+
     def _maybe_handle_track_end(self, pos: int, dur: int) -> bool:
         """Final-position fallback; never truncate a still-playing track."""
         try:
@@ -2338,6 +2351,14 @@ class AudioPlayerScreen(Screen):
                 still_playing = bool(ma.android_player and ma.android_player.isPlaying())
             except Exception:
                 still_playing = True
+            # The native loop is responsible for crossing EOF. A UI tick
+            # sampled at duration must not release a still-playing decoder.
+            if still_playing and self.repeat:
+                try:
+                    if ma.android_player.isLooping():
+                        return False
+                except Exception:
+                    pass
             if still_playing and pos < dur:
                 return False
             self._bg_endguard_fired_gen = self._load_gen
@@ -2367,6 +2388,9 @@ class AudioPlayerScreen(Screen):
         # Some Android MediaPlayers report duration=0 immediately after
         # start(). Do not disable the only off-screen completion watchdog.
         self._completion_guard_gen = gen
+        watched_player = getattr(ma, "android_player", None)
+        guard_ticket = object()
+        self._completion_guard_ticket = guard_ticket
         if getattr(self, "_pymusic_end_lock", None) is None:
             self._pymusic_end_lock = threading.Lock()
 
@@ -2375,7 +2399,9 @@ class AudioPlayerScreen(Screen):
             with lock:
                 if not self._is_current_gen(gen):
                     return False
-                if self._completion_guard_gen != gen:
+                if (self._completion_guard_gen != gen
+                        or self._completion_guard_ticket is not guard_ticket
+                        or getattr(ma, "android_player", None) is not watched_player):
                     return False
                 if self._bg_endguard_fired_gen == gen:
                     return False
@@ -2390,7 +2416,10 @@ class AudioPlayerScreen(Screen):
             )
             self._resume_pos_ms = 0
             if self.repeat:
-                threading.Thread(target=self._restart_same, daemon=True).start()
+                def repeat_current():
+                    if self._is_current_gen(gen) and not self._user_paused:
+                        self._restart_same()
+                threading.Thread(target=repeat_current, daemon=True).start()
             elif self._auto_skip:
                 self._queue_auto_next()
             else:
@@ -2406,6 +2435,8 @@ class AudioPlayerScreen(Screen):
             while (
                 self._is_current_gen(gen)
                 and self._completion_guard_gen == gen
+                and self._completion_guard_ticket is guard_ticket
+                and getattr(ma, "android_player", None) is watched_player
             ):
                 if not self._playback_desired or self._user_paused:
                     return
@@ -2436,6 +2467,17 @@ class AudioPlayerScreen(Screen):
                     continue
 
                 remaining = max(0, observed_duration_ms - pos)
+                # Native local looping needs no artificial end transition.
+                # If the decoder genuinely stops, retain the recovery path.
+                try:
+                    native_loop = bool(self.repeat and player.isLooping())
+                except Exception:
+                    native_loop = False
+                if native_loop and playing:
+                    stalled_near_end_since = 0.0
+                    last_near_end_pos = -1
+                    time.sleep(0.35)
+                    continue
                 if (not playing) and remaining <= 1500:
                     fire_end_once("player-stopped-near-end", pos, playing)
                     return
@@ -4583,7 +4625,7 @@ class AudioPlayerScreen(Screen):
             ).start()
 
         def _on_complete():
-            if not self._is_current_gen(gen):
+            if not self._is_current_gen(gen) or not self._playback_desired or self._user_paused:
                 return
             if self._bg_endguard_fired_gen == gen:
                 return
@@ -5449,6 +5491,7 @@ class AudioPlayerScreen(Screen):
             except Exception:
                 pass
 
+            self._sync_native_repeat()
             ma._mp_start()
             # Save the complete audio bytes for tomorrow's offline replay.
             # A delayed worker handles network/disk I/O, never this playback path.
@@ -5884,13 +5927,16 @@ class AudioPlayerScreen(Screen):
             pass
 
     def _restart_same(self):
-        if not self._playback_desired or not self._last_video_url:
+        if not self._playback_desired or not self._last_video_url or self._user_paused:
             return
+        # Fallback for streaming or a decoder that really completed.
+        # Invalidate every old completion callback before replacing it.
+        self._load_gen += 1
+        self._completion_guard_gen = -1
         try:
             ma._mp_reset_release()
         except Exception:
             pass
-        # Repeat must use the actual local file before a signed remote URL.
         self._resume_pos_ms = 0
         self._bg_endguard_fired_gen = -1
         if self._try_start_cached_audio(self._last_video_url, self._load_gen):
@@ -6162,6 +6208,7 @@ class AudioPlayerScreen(Screen):
         if video_on and not self._is_screen_active():
             video_on = False
         self._video_active = bool(video_on)
+        self._sync_native_repeat()
         try:
             if not video_on:
                 ma._mp_set_volume(1.0)
@@ -6720,6 +6767,7 @@ class AudioPlayerScreen(Screen):
 
     def toggle_repeat(self, *a):
         self.repeat = not self.repeat
+        self._sync_native_repeat()
         try:
             self.ids.repeat_btn.source = "ico/icorepeat_active.png" if self.repeat else "ico/icorepeat.png"
             inline_repeat = self.ids.get("repeat_inline_btn")
