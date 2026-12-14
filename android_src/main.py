@@ -1167,10 +1167,8 @@ class YoutubeShortsScreen(YoutubeWebScreen):
             ma.webview_show(url)
             # Native audio must not play over a Shorts video.
             player = self.manager.get_screen("audio")
-            if ma.is_playing:
-                player._user_paused = True
-                ma._mp_pause()
-                player._ui_set_playing(False)
+            if ma.is_playing or player._playback_desired:
+                player._pause_playback()
         except Exception as exc:
             ma.log(f"[SHORTS] open failed: {type(exc).__name__}")
 
@@ -1460,6 +1458,7 @@ class YoutubeSearchApp(MDApp):
 
     def on_pause(self):
         ma.log("[LIFECYCLE] PyMusic on_pause")
+        ma.webview_set_background(True)
         try:
             root = getattr(self, "root", None)
             if root and hasattr(root, "handle_app_pause"):
@@ -1470,6 +1469,7 @@ class YoutubeSearchApp(MDApp):
 
     def on_resume(self):
         ma.log("[LIFECYCLE] PyMusic on_resume")
+        ma.webview_set_background(False)
         try:
             ma.apply_light_system_bars()
         except Exception:
@@ -1486,6 +1486,7 @@ class YoutubeSearchApp(MDApp):
             pass
 
     def on_stop(self):
+        ma.release_wake_lock()
         ma.log("[LIFECYCLE] PyMusic clean on_stop")
 
 

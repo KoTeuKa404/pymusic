@@ -1,0 +1,1 @@
+<service android:name="org.koteuka404.pymusic.PlaybackForegroundService" android:exported="false" android:foregroundServiceType="mediaPlayback" android:stopWithTask="true" />

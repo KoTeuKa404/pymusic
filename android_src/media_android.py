@@ -892,6 +892,11 @@ def webview_show(url: str | None = None):
         _webview_container.setVisibility(View.VISIBLE)
         _webview_shown = True
         try:
+            _webview.resumeTimers()
+            _webview.onResume()
+        except Exception:
+            pass
+        try:
             _webview_container.bringToFront()
             _webview.bringToFront()
         except Exception:
@@ -932,10 +937,33 @@ def webview_hide():
                 pass
         _webview_container.setVisibility(View.GONE)
         _webview_shown = False
+        try:
+            if _webview is not None:
+                _webview.onPause()
+                _webview.pauseTimers()
+        except Exception:
+            pass
         # SDL was never detached; simply hide the native WebView layer.
         log("[WEB] WebView hidden")
     except Exception as e:
         log(f"[WEB] hide err: {e}")
+
+
+@run_on_ui_thread
+def webview_set_background(background):
+    # WebView timers are process-wide. Resume only when our native browser
+    # is actually visible; hidden YouTube pages must not run JS timers.
+    try:
+        if _webview is None:
+            return
+        if background or not _webview_shown:
+            _webview.onPause()
+            _webview.pauseTimers()
+        else:
+            _webview.resumeTimers()
+            _webview.onResume()
+    except Exception:
+        pass
 
 
 @run_on_ui_thread
@@ -1105,7 +1133,16 @@ class OnInfoListener(PythonJavaClass):
 
 # ===================== Wake/WiFi locks =====================
 
+def _set_playback_foreground(active):
+    try:
+        service = autoclass("org.koteuka404.pymusic.PlaybackForegroundService")
+        service.setPlaybackActive(activity, bool(active))
+    except Exception as exc:
+        log(f"[FGS] playback service unavailable: {type(exc).__name__}")
+
+
 def acquire_wake_lock():
+    _set_playback_foreground(True)
     try:
         if not wake_lock.isHeld():
             wake_lock.acquire()
@@ -1117,6 +1154,7 @@ def acquire_wake_lock():
 
 
 def release_wake_lock():
+    _set_playback_foreground(False)
     try:
         if wake_lock.isHeld():
             wake_lock.release()
@@ -1779,7 +1817,12 @@ def create_or_update_media_notification(*,
 
         nm = cast('android.app.NotificationManager',
                   act.getSystemService(Context.NOTIFICATION_SERVICE))
-        nm.notify(NOTIF_ID, b.build())
+        notification = b.build()
+        try:
+            autoclass("org.koteuka404.pymusic.PlaybackForegroundService").rememberNotification(notification)
+        except Exception:
+            pass
+        nm.notify(NOTIF_ID, notification)
         _LAST_NOTIFICATION_SIGNATURE = signature
         log(f"[NOTIF] updated (actions={actions_added})")
     except Exception as e:
@@ -1790,6 +1833,11 @@ def create_or_update_media_notification(*,
 def cancel_media_notification():
     global _LAST_NOTIFICATION_SIGNATURE
     _LAST_NOTIFICATION_SIGNATURE = None
+    _set_playback_foreground(False)
+    try:
+        autoclass("org.koteuka404.pymusic.PlaybackForegroundService").rememberNotification(None)
+    except Exception:
+        pass
     try:
         nm = cast('android.app.NotificationManager',
                   activity.getSystemService(Context.NOTIFICATION_SERVICE))
@@ -2121,7 +2169,7 @@ def update_media_session_state(is_playing: bool, position_ms: int = 0,
                 # Keep signed displacement: a seek backwards cannot be
                 # mistaken for normal forward playback.
                 if ((speed == 0.0 and abs(position - predicted) < 100)
-                        or (speed > 0.0 and elapsed < 4.0
+                        or (speed > 0.0 and elapsed < 12.0
                             and abs(position - predicted) < 750)):
                     return
 

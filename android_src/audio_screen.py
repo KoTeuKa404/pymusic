@@ -1414,11 +1414,14 @@ class AudioPlayerScreen(Screen):
                     self._resume_pos_ms = int(ma.android_player.getCurrentPosition() or 0)
             except Exception:
                 pass
+            self._suspend_playback_polling()
             self._ui_set_playing(False)
         elif event == 1:
             self._user_paused = False
             self._playback_desired = True
             ma.is_playing = True
+            ma.acquire_wake_lock()
+            self._restart_playback_polling()
             self._ui_set_playing(True)
         elif event in (3, 4):
             try:
@@ -1429,6 +1432,13 @@ class AudioPlayerScreen(Screen):
                 if self._video_player is not None:
                     duration = int(ma.android_player.getDuration() or 0) if ma.android_player else 0
                     self._video_player.set_native_progress(target, max(1, duration))
+                if ma.android_player and ma._is_prepared():
+                    duration = int(ma.android_player.getDuration() or 0)
+                    ma.update_media_session_state(
+                        not self._user_paused, position_ms=target, duration_ms=duration,
+                        can_seek=duration > 0, repeat_enabled=bool(self.repeat),
+                        favorite_enabled=bool(self._favorite), force=True,
+                    )
             except Exception:
                 pass
         try:
@@ -1719,6 +1729,11 @@ class AudioPlayerScreen(Screen):
     def handle_app_pause(self):
         self._app_in_background = True
         self._last_bg_resume_ts = time.time()
+        self._cancel_progress_polling()
+        if self._playback_desired and not self._user_paused:
+            self._start_media_timeline_worker(self._load_gen)
+        else:
+            self._suspend_playback_polling()
         try:
             self._video_was_active = bool(self._video_active)
             if self._video_active or getattr(self, "_pymusic_video_starting", False) or getattr(self, "_video_launch_requested_gen", -1) == self._load_gen:
@@ -1773,6 +1788,10 @@ class AudioPlayerScreen(Screen):
         for delay in (0.0, 0.06, 0.18, 0.40):
             Clock.schedule_once(lambda _dt: self._bind_player_geometry(), delay)
         self._app_in_background = False
+        self._media_timeline_ticket = None
+        self._media_timeline_worker = None
+        if self._playback_desired and not self._user_paused:
+            self._schedule_progress()
         self._last_bg_resume_ts = time.time()
         self._last_watch_pos = None
         self._buffer_watchdog_ts = time.time()
@@ -2228,10 +2247,14 @@ class AudioPlayerScreen(Screen):
         bridge = _native_transport_bridge()
         try:
             if bridge is not None and bool(bridge.isUserPaused()):
-                self._user_paused = True
-                self._playback_desired = False
+                if self._playback_desired or not self._user_paused:
+                    self._user_paused = True
+                    self._playback_desired = False
+                    self._suspend_playback_polling()
         except Exception:
             pass
+        if not self._playback_desired or self._user_paused:
+            return
         # працює навіть у фоні
         try:
             if ma.android_player and ma._is_prepared():
@@ -2291,6 +2314,8 @@ class AudioPlayerScreen(Screen):
             print("[BG TICK] err:", e)
 
     def _background_tick(self, dt):
+        if not self._playback_desired or self._user_paused:
+            return
         try:
             if (
                 getattr(self, "_pymusic_muxed_video_master", False)
@@ -2373,6 +2398,7 @@ class AudioPlayerScreen(Screen):
                 return bool(self._queue_auto_next())
             self._playback_desired = False
             self._user_paused = True
+            self._suspend_playback_polling()
             Clock.schedule_once(lambda _dt: self._ui_set_playing(False), 0)
             return True
         except Exception as exc:
@@ -2426,6 +2452,7 @@ class AudioPlayerScreen(Screen):
             else:
                 self._playback_desired = False
                 self._user_paused = True
+                self._suspend_playback_polling()
                 Clock.schedule_once(lambda _dt: self._ui_set_playing(False), 0)
             return True
 
@@ -2477,7 +2504,7 @@ class AudioPlayerScreen(Screen):
                 if native_loop and playing:
                     stalled_near_end_since = 0.0
                     last_near_end_pos = -1
-                    time.sleep(0.35)
+                    time.sleep(2.5)
                     continue
                 if (not playing) and remaining <= 1500:
                     fire_end_once("player-stopped-near-end", pos, playing)
@@ -2514,10 +2541,10 @@ class AudioPlayerScreen(Screen):
                     stalled_near_end_since = 0.0
                     last_near_end_pos = -1
 
-                if remaining > 5000:
-                    delay = 0.75
+                if remaining > 10000:
+                    delay = min(3.0, (remaining - 5000) / 1000.0)
                 elif remaining > 1500:
-                    delay = 0.35
+                    delay = 0.5
                 else:
                     delay = 0.12
                 time.sleep(delay)
@@ -4576,7 +4603,8 @@ class AudioPlayerScreen(Screen):
 
     def _start_from_known_stream(self, gen: int | None = None):
         gen = self._load_gen if gen is None else gen
-        if not self._is_current_gen(gen):
+        if (not self._is_current_gen(gen) or not self._playback_desired
+                or self._user_paused):
             return
         source = str(getattr(self, "_stream_url", "") or "")
         if source:
@@ -5590,7 +5618,10 @@ class AudioPlayerScreen(Screen):
 
             self._start_completion_guard(gen, int(dur or 0))
             self._start_media_timeline_worker(gen)
-            Clock.schedule_once(lambda dt: self._ui_set_playing(True), 0)
+            Clock.schedule_once(
+                lambda dt: self._ui_set_playing(True)
+                if self._is_current_gen(gen) and self._playback_desired and not self._user_paused else None, 0,
+            )
             self._schedule_progress()
             self._schedule_expiry()
             self._launch_video_after_audio_start(gen)
@@ -5711,6 +5742,8 @@ class AudioPlayerScreen(Screen):
                 time.sleep(0.35)
 
                 if int(getattr(self, "_load_gen", -1)) != expected_gen:
+                    return
+                if not self._playback_desired or self._user_paused:
                     return
                 if str(getattr(self, "_last_video_url", "") or "") != current_url:
                     return
@@ -6531,26 +6564,66 @@ class AudioPlayerScreen(Screen):
 
     # ==================== progress / expiry ====================
 
-    def _start_media_timeline_worker(self, gen: int):
-        """Publish the native audio clock even when Kivy Clock is suspended."""
+    def _cancel_progress_polling(self):
+        if self._update_ev:
+            self._update_ev.cancel()
+            self._update_ev = None
+        self._stop_buffer_watchdog()
+
+    def _suspend_playback_polling(self):
+        # Invalidate both workers even if Pause/Play happens before they wake.
+        self._completion_guard_ticket = None
+        self._completion_guard_gen = -1
+        self._media_timeline_ticket = None
+        self._media_timeline_worker = None
+        self._cancel_progress_polling()
+        ma.release_wake_lock()
+
+    def _restart_playback_polling(self):
+        if not self._playback_desired or self._user_paused:
+            return
         player = getattr(ma, "android_player", None)
-        if player is None or not self._is_current_gen(gen):
+        if player is None or not ma._is_prepared():
+            return
+        gen = self._load_gen
+        try:
+            dur = int(player.getDuration() or 0)
+        except Exception:
+            dur = 0
+        self._bg_endguard_fired_gen = -1
+        self._start_completion_guard(gen, dur)
+        self._start_media_timeline_worker(gen)
+        self._schedule_progress()
+
+    def _start_media_timeline_worker(self, gen: int):
+        """One active background clock; no JNI polling while paused."""
+        player = getattr(ma, "android_player", None)
+        if (player is None or not self._is_current_gen(gen)
+                or not self._app_in_background or not self._playback_desired
+                or self._user_paused):
             return
         previous = getattr(self, "_media_timeline_worker", None)
         if previous and previous[0] == gen and previous[1] is player and previous[2].is_alive():
             return
+        ticket = object()
+        self._media_timeline_ticket = ticket
+
+        def active():
+            return (self._is_current_gen(gen) and getattr(ma, "android_player", None) is player
+                    and self._media_timeline_ticket is ticket and self._app_in_background
+                    and self._playback_desired and not self._user_paused)
 
         def job():
             previous_pos = None
-            while self._is_current_gen(gen) and getattr(ma, "android_player", None) is player:
+            while active():
                 try:
-                    if ma._is_prepared() and self._app_in_background:
+                    if ma._is_prepared():
                         pos = max(0, int(player.getCurrentPosition() or 0))
                         dur = max(0, int(player.getDuration() or 0))
                         playing = bool(player.isPlaying())
                         advancing = playing and (previous_pos is None or pos != previous_pos)
                         previous_pos = pos
-                        if not self._is_current_gen(gen) or ma.android_player is not player:
+                        if not active():
                             return
                         ma.update_media_session_state(
                             playing, position_ms=pos, duration_ms=dur,
@@ -6566,15 +6639,18 @@ class AudioPlayerScreen(Screen):
                         previous_pos = None
                 except Exception:
                     pass
-                time.sleep(0.8 if self._app_in_background else 1.5)
+                # SystemUI interpolates the position between samples.
+                # Keep prefetch/loop-wrap detection without subsecond wakes.
+                time.sleep(2.0)
 
         worker = threading.Thread(target=job, name="pymusic-media-timeline", daemon=True)
         self._media_timeline_worker = (gen, player, worker)
         worker.start()
 
     def _schedule_progress(self):
-        if self._update_ev:
-            Clock.unschedule(self._tick)
+        self._cancel_progress_polling()
+        if self._app_in_background or not self._playback_desired or self._user_paused:
+            return
         self._update_ev = Clock.schedule_interval(self._tick, 0.5)
         self._start_buffer_watchdog()
 
@@ -6627,6 +6703,8 @@ class AudioPlayerScreen(Screen):
             ).start()
 
     def _tick(self, dt):
+        if self._app_in_background or not self._playback_desired or self._user_paused:
+            return
         if not ma.android_player:
             return
         try:
@@ -7130,13 +7208,14 @@ class AudioPlayerScreen(Screen):
 
                 self._playback_desired = False
                 self._user_paused = True
-                ma.release_wake_lock()
+                self._suspend_playback_polling()
                 Clock.schedule_once(lambda _dt: self._ui_set_playing(False), 0)
             except Exception as exc:
                 print("[BG-NEXT] advance failed:", exc)
                 if int(getattr(self, "_load_gen", -1)) == gen:
                     self._playback_desired = False
                     self._user_paused = True
+                    self._suspend_playback_polling()
                     Clock.schedule_once(lambda _dt: self._ui_set_playing(False), 0)
 
         # MediaPlayer completion arrives outside Kivy. Always execute the
@@ -7230,6 +7309,7 @@ class AudioPlayerScreen(Screen):
                 self._video_player.pause()
         except Exception:
             pass
+        self._suspend_playback_polling()
         self._ui_set_playing(False)
 
     def _resume_playback(self):
@@ -7274,6 +7354,7 @@ class AudioPlayerScreen(Screen):
             # remote video buffers. Periodic drift correction remains active.
         except Exception as exc:
             print("[VIDEO] optional resume failed:", type(exc).__name__)
+        self._restart_playback_polling()
         try:
             self._ui_set_playing(True)
             if self._video_enabled and not self._video_active:
@@ -7314,6 +7395,9 @@ class AudioPlayerScreen(Screen):
         self._mark_java_transport(True)
         self._playback_desired = False
         self._load_gen += 1
+        self._completion_guard_ticket = None
+        self._media_timeline_ticket = None
+        self._media_timeline_worker = None
         try:
             if self._update_ev:
                 Clock.unschedule(self._tick)

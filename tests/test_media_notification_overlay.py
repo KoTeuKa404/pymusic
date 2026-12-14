@@ -143,6 +143,39 @@ class NativeLayerAndNotificationTests(unittest.TestCase):
         self.assertFalse(ns["_webview_shown"])
         self.assertIn("stop", events)
 
+    def test_media_foreground_service_is_private_nonsticky_and_reuses_notification(self):
+        service = (ROOT / "java_src/org/koteuka404/pymusic/PlaybackForegroundService.java").read_text(encoding="utf-8")
+        spec = (ROOT / "buildozer.spec").read_text(encoding="utf-8")
+        manifest = (ROOT / "android_media_service.xml").read_text(encoding="utf-8")
+        self.assertIn("android.extra_manifest_application_arguments = android_media_service.xml", spec)
+        self.assertIn('android:exported="false"', manifest)
+        self.assertIn('android:foregroundServiceType="mediaPlayback"', manifest)
+        self.assertIn("FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK", service)
+        self.assertIn("START_NOT_STICKY", service)
+        self.assertIn("STOP_FOREGROUND_DETACH", service)
+        self.assertIn("NOTIFICATION_ID = 4242", service)
+        source = (ANDROID / "media_android.py").read_text(encoding="utf-8")
+        self.assertIn("_set_playback_foreground(True)", source)
+        self.assertIn("_set_playback_foreground(False)", source)
+        self.assertIn("rememberNotification(notification)", source)
+
+    def test_hidden_webview_timers_suspend_and_visible_webview_resumes(self):
+        calls = []
+        browser = SimpleNamespace(
+            onPause=lambda: calls.append("pause"),
+            pauseTimers=lambda: calls.append("timers-off"),
+            resumeTimers=lambda: calls.append("timers-on"),
+            onResume=lambda: calls.append("resume"),
+        )
+        ns = {"_webview": browser, "_webview_shown": True}
+        lifecycle = isolate("media_android.py", "webview_set_background", ns)
+        lifecycle(True)
+        lifecycle(False)
+        ns["_webview_shown"] = False
+        lifecycle(False)
+        self.assertEqual(calls, ["pause", "timers-off", "timers-on", "resume",
+                                 "pause", "timers-off"])
+
     def test_decoder_cleanup_keeps_wake_lock_until_stop(self):
         calls = []
         owner = SimpleNamespace(_update_ev=None, _refresh_ev=None,
@@ -407,7 +440,9 @@ class NativeLayerAndNotificationTests(unittest.TestCase):
             "def cancel_media_notification(", 1
         )[0]
         self.assertIn("signature == _LAST_NOTIFICATION_SIGNATURE", updater)
-        self.assertIn("nm.notify(NOTIF_ID, b.build())", updater)
+        self.assertIn("notification = b.build()", updater)
+        self.assertIn("rememberNotification(notification)", updater)
+        self.assertIn("nm.notify(NOTIF_ID, notification)", updater)
         self.assertIn("_LAST_NOTIFICATION_SIGNATURE = signature", updater)
         self.assertIn("style.setMediaSession(session_token)", updater)
         self.assertIn('style.setShowActionsInCompactView(*idx)', updater)
