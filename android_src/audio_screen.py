@@ -45,7 +45,7 @@ _OFFLINE_AUDIO_MAX_TOTAL_BYTES = 768 * 1024 * 1024
 _OFFLINE_AUDIO_MIN_FREE_BYTES = 128 * 1024 * 1024
 from headset_listener import headset_router
 from recent_utils import (
-from recent_utils import history_playable_index
+    history_playable_index,
     load_recent,
     save_recent,
     update_recent_cache,
