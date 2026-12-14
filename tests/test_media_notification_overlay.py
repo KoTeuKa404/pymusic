@@ -440,7 +440,9 @@ class NativeLayerAndNotificationTests(unittest.TestCase):
             "def cancel_media_notification(", 1
         )[0]
         self.assertIn("signature == _LAST_NOTIFICATION_SIGNATURE", updater)
-        self.assertIn("nm.notify(NOTIF_ID, b.build())", updater)
+        self.assertIn("notification = b.build()", updater)
+        self.assertIn("rememberNotification(notification)", updater)
+        self.assertIn("nm.notify(NOTIF_ID, notification)", updater)
         self.assertIn("_LAST_NOTIFICATION_SIGNATURE = signature", updater)
         self.assertIn("style.setMediaSession(session_token)", updater)
         self.assertIn('style.setShowActionsInCompactView(*idx)', updater)
