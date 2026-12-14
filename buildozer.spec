@@ -40,7 +40,7 @@ android.allow_backup = True
 android.entrypoint = org.koteuka404.pymusic.MediaKeyActivity
 android.apptheme = @android:style/Theme.NoTitleBar
 android.add_src = java_src
-android.extra_manifest_application_arguments = android_media_service.xml
+p4a.hook = android_manifest_hook.py
 # Register PyMusic's existing PNG action icons as real Android drawable
 # resources. Android 13 SystemUI PlaybackState.CustomAction requires a
 # resource ID; an image path inside the Python/Kivy APK is not sufficient.

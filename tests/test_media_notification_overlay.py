@@ -147,7 +147,8 @@ class NativeLayerAndNotificationTests(unittest.TestCase):
         service = (ROOT / "java_src/org/koteuka404/pymusic/PlaybackForegroundService.java").read_text(encoding="utf-8")
         spec = (ROOT / "buildozer.spec").read_text(encoding="utf-8")
         manifest = (ROOT / "android_media_service.xml").read_text(encoding="utf-8")
-        self.assertIn("android.extra_manifest_application_arguments = android_media_service.xml", spec)
+        self.assertIn("p4a.hook = android_manifest_hook.py", spec)
+        self.assertNotIn("android.extra_manifest_application_arguments = android_media_service.xml", spec)
         self.assertIn('android:exported="false"', manifest)
         self.assertIn('android:foregroundServiceType="mediaPlayback"', manifest)
         self.assertIn("FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK", service)
@@ -158,6 +159,28 @@ class NativeLayerAndNotificationTests(unittest.TestCase):
         self.assertIn("_set_playback_foreground(True)", source)
         self.assertIn("_set_playback_foreground(False)", source)
         self.assertIn("rememberNotification(notification)", source)
+
+    def test_manifest_hook_registers_service_as_child_and_is_idempotent(self):
+        import importlib.util
+        import tempfile
+        import xml.etree.ElementTree as ET
+        spec = importlib.util.spec_from_file_location("pymusic_manifest_hook", ROOT / "android_manifest_hook.py")
+        hook = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(hook)
+        android = "{http://schemas.android.com/apk/res/android}"
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "AndroidManifest.xml"
+            path.write_text('<manifest xmlns:android="http://schemas.android.com/apk/res/android"><application android:label="PyMusic"><activity android:name=".MediaKeyActivity"/></application></manifest>', encoding="utf-8")
+            for _ in range(2):
+                hook.register_playback_service(path, ROOT / "android_media_service.xml")
+            app = ET.parse(path).getroot().find("application")
+            self.assertEqual(app.get(android + "label"), "PyMusic")
+            self.assertIsNotNone(app.find("activity"))
+            services = app.findall("service")
+            self.assertEqual(len(services), 1)
+            self.assertEqual(services[0].get(android + "name"), hook.SERVICE)
+            self.assertEqual(services[0].get(android + "exported"), "false")
+            self.assertEqual(services[0].get(android + "foregroundServiceType"), "mediaPlayback")
 
     def test_hidden_webview_timers_suspend_and_visible_webview_resumes(self):
         calls = []

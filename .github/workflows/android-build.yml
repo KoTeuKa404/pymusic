@@ -8,6 +8,8 @@ on:
       - "java_src/**"
       - "p4a-recipes/**"
       - "buildozer.spec"
+      - "android_manifest_hook.py"
+      - "android_media_service.xml"
       - ".github/workflows/android-build.yml"
   workflow_dispatch:
 
@@ -68,6 +70,10 @@ jobs:
             ~/.gradle/wrapper
             .buildozer/android/platform
           key: pymusic-android-p4a-develop-${{ runner.os }}-${{ hashFiles('buildozer.spec', 'p4a-recipes/**') }}
+          # Known-good cache from before the manifest-only configuration change.
+          # Python/NDK/ABI/recipes are unchanged; p4a regenerates the APK manifest.
+          restore-keys: |
+            pymusic-android-p4a-develop-${{ runner.os }}-9636ede48c9e927c89be6659b967e6caefd215b934ea689c7812bceb248c6056
 
       - name: Build debug APK
         env:
