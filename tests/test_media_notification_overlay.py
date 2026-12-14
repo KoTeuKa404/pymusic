@@ -143,6 +143,22 @@ class NativeLayerAndNotificationTests(unittest.TestCase):
         self.assertFalse(ns["_webview_shown"])
         self.assertIn("stop", events)
 
+    def test_media_foreground_service_is_private_nonsticky_and_reuses_notification(self):
+        service = (ROOT / "java_src/org/koteuka404/pymusic/PlaybackForegroundService.java").read_text(encoding="utf-8")
+        spec = (ROOT / "buildozer.spec").read_text(encoding="utf-8")
+        manifest = (ROOT / "android_media_service.xml").read_text(encoding="utf-8")
+        self.assertIn("android.extra_manifest_application_arguments = android_media_service.xml", spec)
+        self.assertIn('android:exported="false"', manifest)
+        self.assertIn('android:foregroundServiceType="mediaPlayback"', manifest)
+        self.assertIn("FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK", service)
+        self.assertIn("START_NOT_STICKY", service)
+        self.assertIn("STOP_FOREGROUND_DETACH", service)
+        self.assertIn("NOTIFICATION_ID = 4242", service)
+        source = (ANDROID / "media_android.py").read_text(encoding="utf-8")
+        self.assertIn("_set_playback_foreground(True)", source)
+        self.assertIn("_set_playback_foreground(False)", source)
+        self.assertIn("rememberNotification(notification)", source)
+
     def test_hidden_webview_timers_suspend_and_visible_webview_resumes(self):
         calls = []
         browser = SimpleNamespace(

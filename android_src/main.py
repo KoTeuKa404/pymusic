@@ -1486,6 +1486,7 @@ class YoutubeSearchApp(MDApp):
             pass
 
     def on_stop(self):
+        ma.release_wake_lock()
         ma.log("[LIFECYCLE] PyMusic clean on_stop")
 
 

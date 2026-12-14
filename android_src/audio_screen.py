@@ -2398,6 +2398,7 @@ class AudioPlayerScreen(Screen):
                 return bool(self._queue_auto_next())
             self._playback_desired = False
             self._user_paused = True
+            self._suspend_playback_polling()
             Clock.schedule_once(lambda _dt: self._ui_set_playing(False), 0)
             return True
         except Exception as exc:
@@ -2451,6 +2452,7 @@ class AudioPlayerScreen(Screen):
             else:
                 self._playback_desired = False
                 self._user_paused = True
+                self._suspend_playback_polling()
                 Clock.schedule_once(lambda _dt: self._ui_set_playing(False), 0)
             return True
 
@@ -4601,7 +4603,8 @@ class AudioPlayerScreen(Screen):
 
     def _start_from_known_stream(self, gen: int | None = None):
         gen = self._load_gen if gen is None else gen
-        if not self._is_current_gen(gen):
+        if (not self._is_current_gen(gen) or not self._playback_desired
+                or self._user_paused):
             return
         source = str(getattr(self, "_stream_url", "") or "")
         if source:
@@ -7205,13 +7208,14 @@ class AudioPlayerScreen(Screen):
 
                 self._playback_desired = False
                 self._user_paused = True
-                ma.release_wake_lock()
+                self._suspend_playback_polling()
                 Clock.schedule_once(lambda _dt: self._ui_set_playing(False), 0)
             except Exception as exc:
                 print("[BG-NEXT] advance failed:", exc)
                 if int(getattr(self, "_load_gen", -1)) == gen:
                     self._playback_desired = False
                     self._user_paused = True
+                    self._suspend_playback_polling()
                     Clock.schedule_once(lambda _dt: self._ui_set_playing(False), 0)
 
         # MediaPlayer completion arrives outside Kivy. Always execute the

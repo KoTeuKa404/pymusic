@@ -1133,7 +1133,16 @@ class OnInfoListener(PythonJavaClass):
 
 # ===================== Wake/WiFi locks =====================
 
+def _set_playback_foreground(active):
+    try:
+        service = autoclass("org.koteuka404.pymusic.PlaybackForegroundService")
+        service.setPlaybackActive(activity, bool(active))
+    except Exception as exc:
+        log(f"[FGS] playback service unavailable: {type(exc).__name__}")
+
+
 def acquire_wake_lock():
+    _set_playback_foreground(True)
     try:
         if not wake_lock.isHeld():
             wake_lock.acquire()
@@ -1145,6 +1154,7 @@ def acquire_wake_lock():
 
 
 def release_wake_lock():
+    _set_playback_foreground(False)
     try:
         if wake_lock.isHeld():
             wake_lock.release()
@@ -1807,7 +1817,12 @@ def create_or_update_media_notification(*,
 
         nm = cast('android.app.NotificationManager',
                   act.getSystemService(Context.NOTIFICATION_SERVICE))
-        nm.notify(NOTIF_ID, b.build())
+        notification = b.build()
+        try:
+            autoclass("org.koteuka404.pymusic.PlaybackForegroundService").rememberNotification(notification)
+        except Exception:
+            pass
+        nm.notify(NOTIF_ID, notification)
         _LAST_NOTIFICATION_SIGNATURE = signature
         log(f"[NOTIF] updated (actions={actions_added})")
     except Exception as e:
@@ -1818,6 +1833,11 @@ def create_or_update_media_notification(*,
 def cancel_media_notification():
     global _LAST_NOTIFICATION_SIGNATURE
     _LAST_NOTIFICATION_SIGNATURE = None
+    _set_playback_foreground(False)
+    try:
+        autoclass("org.koteuka404.pymusic.PlaybackForegroundService").rememberNotification(None)
+    except Exception:
+        pass
     try:
         nm = cast('android.app.NotificationManager',
                   activity.getSystemService(Context.NOTIFICATION_SERVICE))
