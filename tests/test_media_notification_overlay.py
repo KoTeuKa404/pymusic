@@ -143,6 +143,23 @@ class NativeLayerAndNotificationTests(unittest.TestCase):
         self.assertFalse(ns["_webview_shown"])
         self.assertIn("stop", events)
 
+    def test_hidden_webview_timers_suspend_and_visible_webview_resumes(self):
+        calls = []
+        browser = SimpleNamespace(
+            onPause=lambda: calls.append("pause"),
+            pauseTimers=lambda: calls.append("timers-off"),
+            resumeTimers=lambda: calls.append("timers-on"),
+            onResume=lambda: calls.append("resume"),
+        )
+        ns = {"_webview": browser, "_webview_shown": True}
+        lifecycle = isolate("media_android.py", "webview_set_background", ns)
+        lifecycle(True)
+        lifecycle(False)
+        ns["_webview_shown"] = False
+        lifecycle(False)
+        self.assertEqual(calls, ["pause", "timers-off", "timers-on", "resume",
+                                 "pause", "timers-off"])
+
     def test_decoder_cleanup_keeps_wake_lock_until_stop(self):
         calls = []
         owner = SimpleNamespace(_update_ev=None, _refresh_ev=None,

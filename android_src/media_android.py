@@ -892,6 +892,11 @@ def webview_show(url: str | None = None):
         _webview_container.setVisibility(View.VISIBLE)
         _webview_shown = True
         try:
+            _webview.resumeTimers()
+            _webview.onResume()
+        except Exception:
+            pass
+        try:
             _webview_container.bringToFront()
             _webview.bringToFront()
         except Exception:
@@ -932,10 +937,33 @@ def webview_hide():
                 pass
         _webview_container.setVisibility(View.GONE)
         _webview_shown = False
+        try:
+            if _webview is not None:
+                _webview.onPause()
+                _webview.pauseTimers()
+        except Exception:
+            pass
         # SDL was never detached; simply hide the native WebView layer.
         log("[WEB] WebView hidden")
     except Exception as e:
         log(f"[WEB] hide err: {e}")
+
+
+@run_on_ui_thread
+def webview_set_background(background):
+    # WebView timers are process-wide. Resume only when our native browser
+    # is actually visible; hidden YouTube pages must not run JS timers.
+    try:
+        if _webview is None:
+            return
+        if background or not _webview_shown:
+            _webview.onPause()
+            _webview.pauseTimers()
+        else:
+            _webview.resumeTimers()
+            _webview.onResume()
+    except Exception:
+        pass
 
 
 @run_on_ui_thread
@@ -2121,7 +2149,7 @@ def update_media_session_state(is_playing: bool, position_ms: int = 0,
                 # Keep signed displacement: a seek backwards cannot be
                 # mistaken for normal forward playback.
                 if ((speed == 0.0 and abs(position - predicted) < 100)
-                        or (speed > 0.0 and elapsed < 4.0
+                        or (speed > 0.0 and elapsed < 12.0
                             and abs(position - predicted) < 750)):
                     return
 
